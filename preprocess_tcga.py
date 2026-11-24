@@ -1,0 +1,478 @@
+import pandas as pd
+import numpy as np
+from pathlib import Path
+import requests
+
+print("Setup complete")
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+RAW_DIR = PROJECT_ROOT / "data" / "raw"
+PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
+
+RAW_DIR.mkdir(parents=True, exist_ok=True)
+PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+
+print("Raw data folder:", RAW_DIR)
+print("Processed data folder:", PROCESSED_DIR)
+
+files = {
+    "HiSeqV2.gz": (
+        "https://tcga.xenahubs.net/download/"
+        "TCGA.BRCA.sampleMap/HiSeqV2.gz"
+    ),
+    "BRCA_clinicalMatrix": (
+        "https://tcga.xenahubs.net/download/"
+        "TCGA.BRCA.sampleMap/BRCA_clinicalMatrix"
+    ),
+}
+
+for filename, url in files.items():
+    destination = RAW_DIR / filename
+
+    if destination.exists() and destination.stat().st_size > 0:
+        print(f"{filename} already exists")
+        continue
+
+    print(f"Downloading {filename}...")
+
+    with requests.get(url, stream=True) as response:
+        response.raise_for_status()
+
+        with open(destination, "wb") as file:
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    file.write(chunk)
+
+    print(f"Saved to {destination}")
+
+for path in RAW_DIR.iterdir():
+    size_mb = path.stat().st_size / (1024 ** 2)
+    print(f"{path.name}: {size_mb:.2f} MB")
+
+expression_path = RAW_DIR / "HiSeqV2.gz"
+clinical_path = RAW_DIR / "BRCA_clinicalMatrix"
+
+expression = pd.read_csv(
+    expression_path,
+    sep="\t",
+    index_col=0,
+    compression="gzip"
+)
+
+clinical = pd.read_csv(
+    clinical_path,
+    sep="\t",
+    low_memory=False
+)
+
+print("Expression shape:", expression.shape)
+print("Clinical shape:", clinical.shape)
+
+print("Expression preview:")
+print(expression.iloc[:5, :5])
+
+print("Clinical preview:")
+print(clinical.iloc[:5, :5])
+
+print("First expression row names:")
+print(expression.index[:5].tolist())
+
+print("\nFirst expression column names:")
+print(expression.columns[:5].tolist())
+
+print("\nClinical columns related to samples or subtypes:")
+relevant_columns = [
+    column for column in clinical.columns
+    if any(word in column.lower() for word in ["sample", "pam", "subtype"])
+]
+
+print(relevant_columns)
+
+if "sample_type" in clinical.columns:
+    print("Sample types:")
+    print(clinical["sample_type"].value_counts(dropna=False))
+else:
+    print("sample_type was not found")
+
+if "PAM50Call_RNAseq" in clinical.columns:
+    print("PAM50 subtype counts:")
+    print(clinical["PAM50Call_RNAseq"].value_counts(dropna=False))
+else:
+    print("PAM50Call_RNAseq was not found")
+
+columns_to_view = [
+    "sampleID",
+    "sample_type",
+    "sample_type_id",
+    "PAM50Call_RNAseq"
+]
+
+print(clinical[columns_to_view].head(10))
+
+print("\nSample-type counts:")
+print(clinical["sample_type"].value_counts(dropna=False).to_string())
+
+print("\nPAM50 subtype counts:")
+print(clinical["PAM50Call_RNAseq"].value_counts(dropna=False).to_string())
+
+# ML convention: samples are rows and genes are columns.
+expression_samples = expression.T
+
+# Use the clinical sample identifier as the row index.
+clinical_by_sample = clinical.set_index("sampleID")
+
+# Keep the expression sample order while finding shared IDs.
+common_samples = expression_samples.index[
+    expression_samples.index.isin(clinical_by_sample.index)
+]
+
+print("Expression samples:", expression_samples.shape[0])
+print("Clinical records:", clinical_by_sample.shape[0])
+print("Matching samples:", len(common_samples))
+
+print("\nFirst five matching sample IDs:")
+print(common_samples[:5].tolist())
+
+# Match both tables to the same samples in the same order.
+X_matched = expression_samples.loc[common_samples]
+metadata_matched = clinical_by_sample.loc[common_samples]
+
+valid_subtypes = ["LumA", "LumB", "Basal", "Her2"]
+
+keep_samples = (
+    metadata_matched["sample_type"].eq("Primary Tumor")
+    & metadata_matched["PAM50Call_RNAseq"].isin(valid_subtypes)
+)
+
+X = X_matched.loc[keep_samples]
+y = metadata_matched.loc[keep_samples, "PAM50Call_RNAseq"]
+
+print("Final samples:", X.shape[0])
+print("Genes:", X.shape[1])
+
+print("\nFinal subtype counts:")
+print(y.value_counts().to_string())
+
+patient_ids = X.index.str[:12]
+
+print("Number of samples:", len(X))
+print("Number of unique patients:", patient_ids.nunique())
+print("Repeated patient samples:", patient_ids.duplicated().sum())
+
+if patient_ids.duplicated().sum() > 0:
+    print("\nRepeated patients:")
+    print(patient_ids[patient_ids.duplicated(keep=False)].tolist())
+
+from sklearn.model_selection import train_test_split
+
+# First split: 70% training and 30% temporary.
+X_train, X_temp, y_train, y_temp = train_test_split(
+    X,
+    y,
+    test_size=0.30,
+    random_state=42,
+    stratify=y
+)
+
+# Divide the temporary group equally into validation and test sets.
+X_val, X_test, y_val, y_test = train_test_split(
+    X_temp,
+    y_temp,
+    test_size=0.50,
+    random_state=42,
+    stratify=y_temp
+)
+
+print("Training samples:", X_train.shape[0])
+print("Validation samples:", X_val.shape[0])
+print("Test samples:", X_test.shape[0])
+print("Total:", X_train.shape[0] + X_val.shape[0] + X_test.shape[0])
+
+def show_split_counts(name, labels):
+    counts = labels.value_counts().reindex(valid_subtypes, fill_value=0)
+    percentages = labels.value_counts(normalize=True).reindex(
+        valid_subtypes,
+        fill_value=0
+    ) * 100
+
+    summary = pd.DataFrame({
+        "Count": counts,
+        "Percentage": percentages.round(1)
+    })
+
+    print(f"\n{name}")
+    print(summary)
+
+show_split_counts("Training set", y_train)
+show_split_counts("Validation set", y_val)
+show_split_counts("Test set", y_test)
+
+ARTIFACTS_DIR = PROJECT_ROOT / "artifacts"
+ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+
+print("Project folder:", PROJECT_ROOT)
+print("Processed-data folder:", PROCESSED_DIR)
+
+def create_split_manifest(sample_ids, labels, split_name):
+    manifest = pd.DataFrame({
+        "sample_id": sample_ids,
+        "patient_id": sample_ids.str[:12],
+        "subtype": labels.loc[sample_ids].values,
+        "split": split_name
+    })
+
+    return manifest
+
+
+train_manifest = create_split_manifest(
+    X_train.index,
+    y_train,
+    "train"
+)
+
+val_manifest = create_split_manifest(
+    X_val.index,
+    y_val,
+    "validation"
+)
+
+test_manifest = create_split_manifest(
+    X_test.index,
+    y_test,
+    "test"
+)
+
+split_manifest = pd.concat(
+    [train_manifest, val_manifest, test_manifest],
+    ignore_index=True
+)
+
+print(split_manifest.head())
+
+print("\nSplit counts:")
+print(split_manifest["split"].value_counts().to_string())
+
+print("\nTotal samples:", len(split_manifest))
+print("Unique samples:", split_manifest["sample_id"].nunique())
+print("Unique patients:", split_manifest["patient_id"].nunique())
+
+manifest_path = PROCESSED_DIR / "tcga_brca_split_manifest.csv"
+
+split_manifest.to_csv(
+    manifest_path,
+    index=False
+)
+
+print("Saved:", manifest_path)
+
+manifest_check = pd.read_csv(manifest_path)
+
+print("Reopened shape:", manifest_check.shape)
+print(manifest_check.head())
+
+# Confirm that expression values are numeric.
+X_train_numeric = X_train.apply(pd.to_numeric, errors="coerce")
+
+print("Missing values after numeric conversion:")
+print(X_train_numeric.isna().sum().sum())
+
+# Calculate each gene's variance using training samples only.
+training_gene_variance = X_train_numeric.var(axis=0)
+
+print("Genes evaluated:", len(training_gene_variance))
+print("Genes with zero variance:", (training_gene_variance == 0).sum())
+
+N_GENES = 5000
+
+selected_genes = (
+    training_gene_variance
+    .sort_values(ascending=False)
+    .head(N_GENES)
+    .index
+)
+
+print("Number of selected genes:", len(selected_genes))
+print("First 10 selected genes:")
+print(selected_genes[:10].tolist())
+
+X_train_selected = X_train.loc[:, selected_genes].copy()
+X_val_selected = X_val.loc[:, selected_genes].copy()
+X_test_selected = X_test.loc[:, selected_genes].copy()
+
+print("Training shape:", X_train_selected.shape)
+print("Validation shape:", X_val_selected.shape)
+print("Test shape:", X_test_selected.shape)
+
+print(
+    "Same gene order in all splits:",
+    X_train_selected.columns.equals(X_val_selected.columns)
+    and X_train_selected.columns.equals(X_test_selected.columns)
+)
+
+selected_genes_df = pd.DataFrame({
+    "gene": selected_genes,
+    "training_variance": training_gene_variance.loc[selected_genes].values,
+    "variance_rank": range(1, len(selected_genes) + 1)
+})
+
+selected_genes_path = ARTIFACTS_DIR / "selected_genes_top5000.csv"
+selected_genes_df.to_csv(selected_genes_path, index=False)
+
+print("Saved:", selected_genes_path)
+print(selected_genes_df.head())
+
+from sklearn.preprocessing import StandardScaler
+
+scaler = StandardScaler()
+
+X_train_scaled_array = scaler.fit_transform(X_train_selected)
+X_val_scaled_array = scaler.transform(X_val_selected)
+X_test_scaled_array = scaler.transform(X_test_selected)
+
+print("Scaling complete")
+
+scaler.fit_transform(X_train_selected)
+
+X_train_scaled = pd.DataFrame(
+    X_train_scaled_array,
+    index=X_train_selected.index,
+    columns=selected_genes
+)
+
+X_val_scaled = pd.DataFrame(
+    X_val_scaled_array,
+    index=X_val_selected.index,
+    columns=selected_genes
+)
+
+X_test_scaled = pd.DataFrame(
+    X_test_scaled_array,
+    index=X_test_selected.index,
+    columns=selected_genes
+)
+
+print("Training shape:", X_train_scaled.shape)
+print("Validation shape:", X_val_scaled.shape)
+print("Test shape:", X_test_scaled.shape)
+
+print(
+    "Average training-set gene mean:",
+    abs(X_train_scaled.mean(axis=0)).mean()
+)
+
+print(
+    "Average training-set gene standard deviation:",
+    X_train_scaled.std(axis=0, ddof=0).mean()
+)
+
+print("Missing training values:", X_train_scaled.isna().sum().sum())
+print("Missing validation values:", X_val_scaled.isna().sum().sum())
+print("Missing test values:", X_test_scaled.isna().sum().sum())
+
+import joblib
+
+scaling_parameters = pd.DataFrame({
+    "gene": selected_genes,
+    "training_mean": scaler.mean_,
+    "training_scale": scaler.scale_
+})
+
+scaling_parameters_path = (
+    ARTIFACTS_DIR / "tcga_brca_scaling_parameters.csv"
+)
+
+scaler_path = (
+    ARTIFACTS_DIR / "tcga_brca_standard_scaler.joblib"
+)
+
+scaling_parameters.to_csv(
+    scaling_parameters_path,
+    index=False
+)
+
+joblib.dump(scaler, scaler_path)
+
+print("Saved scaling parameters:", scaling_parameters_path)
+print("Saved fitted scaler:", scaler_path)
+
+X_train_path = PROCESSED_DIR / "X_train_scaled.parquet"
+X_val_path = PROCESSED_DIR / "X_validation_scaled.parquet"
+X_test_path = PROCESSED_DIR / "X_test_scaled.parquet"
+
+X_train_scaled.to_parquet(X_train_path)
+X_val_scaled.to_parquet(X_val_path)
+X_test_scaled.to_parquet(X_test_path)
+
+print("Saved:", X_train_path)
+print("Saved:", X_val_path)
+print("Saved:", X_test_path)
+
+def save_labels(labels, path):
+    label_table = pd.DataFrame({
+        "sample_id": labels.index,
+        "subtype": labels.values
+    })
+
+    label_table.to_csv(path, index=False)
+
+
+y_train_path = PROCESSED_DIR / "y_train.csv"
+y_val_path = PROCESSED_DIR / "y_validation.csv"
+y_test_path = PROCESSED_DIR / "y_test.csv"
+
+save_labels(y_train, y_train_path)
+save_labels(y_val, y_val_path)
+save_labels(y_test, y_test_path)
+
+print("Subtype-label files saved")
+
+import json
+
+preprocessing_record = {
+    "source_cohort": "TCGA-BRCA",
+    "expression_dataset": "TCGA.BRCA.sampleMap/HiSeqV2",
+    "clinical_dataset": "TCGA.BRCA.sampleMap/BRCA_clinicalMatrix",
+    "expression_units": "log2(RSEM + 1)",
+    "included_sample_type": "Primary Tumor",
+    "included_subtypes": ["LumA", "LumB", "Basal", "Her2"],
+    "normal_like_included": False,
+    "total_eligible_samples": int(len(X)),
+    "unique_patients": int(patient_ids.nunique()),
+    "training_samples": int(len(X_train)),
+    "validation_samples": int(len(X_val)),
+    "test_samples": int(len(X_test)),
+    "original_gene_count": int(X.shape[1]),
+    "selected_gene_count": int(len(selected_genes)),
+    "gene_selection": "Top genes by variance calculated on training set only",
+    "scaling": "StandardScaler fitted on training set only",
+    "random_seed": 42
+}
+
+record_path = ARTIFACTS_DIR / "preprocessing_record.json"
+
+with open(record_path, "w") as file:
+    json.dump(preprocessing_record, file, indent=4)
+
+print("Saved:", record_path)
+
+X_train_check = pd.read_parquet(X_train_path)
+y_train_check = pd.read_csv(y_train_path)
+
+print("Reopened training matrix:", X_train_check.shape)
+print("Reopened training labels:", y_train_check.shape)
+
+print(
+    "Sample IDs remain aligned:",
+    X_train_check.index.tolist()
+    == y_train_check["sample_id"].tolist()
+)
+
+print(
+    "Number of genes:",
+    X_train_check.shape[1]
+)
+
+print(
+    "Missing expression values:",
+    X_train_check.isna().sum().sum()
+)
