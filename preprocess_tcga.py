@@ -325,6 +325,16 @@ def main():
     })
 
     selected_genes_path = ARTIFACTS_DIR / "selected_genes_top5000.csv"
+
+    def gene_display_label(gene_id):
+        if gene_id.startswith("?|"):
+            entrez_id = gene_id.split("|", 1)[1]
+            return f"Entrez ID {entrez_id} (no symbol in source)"
+        return gene_id
+
+    selected_genes_df["display_label"] = selected_genes_df["gene"].map(
+        gene_display_label
+    )
     selected_genes_df.to_csv(selected_genes_path, index=False)
 
     print("Saved:", selected_genes_path)
