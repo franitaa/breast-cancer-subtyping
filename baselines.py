@@ -16,7 +16,10 @@ everything to results/baselines/:
 Models (hyperparameters picked on the validation set by macro-F1, scored once on test):
     1. Logistic regression on all 5,000 genes
     2. PCA + logistic regression (same pipeline as an AE/VAE latent, but linear)
-    3. Supervised MLP on all genes (mean +/- std over 3 seeds)
+    3. Supervised MLP on all genes (mean +/- sample std over 3 seeds; alpha picked on
+       validation macro-F1 averaged over the seeds)
+
+Logistic regression and PCA + logistic regression are deterministic: one run each, no std.
 
 The VAE can be scored with exactly the same protocol:
     from baselines import evaluate_latent
@@ -40,6 +43,7 @@ from sklearn.metrics import (
     f1_score,
 )
 from sklearn.neural_network import MLPClassifier
+from sklearn.preprocessing import LabelEncoder
 from sklearn.utils.class_weight import compute_sample_weight
 
 SUBTYPES = ["LumA", "LumB", "Her2", "Basal"]
@@ -120,17 +124,31 @@ def logistic(C, seed=0):
     return LogisticRegression(C=C, class_weight="balanced", max_iter=5000, random_state=seed)
 
 
+class _DecodedMLP:
+    """MLP trained on integer labels (works around a scikit-learn 1.6 early-stopping bug
+    with string labels) that still predicts subtype names."""
+
+    def __init__(self, mlp, encoder):
+        self.mlp, self.encoder = mlp, encoder
+
+    def predict(self, X):
+        return self.encoder.inverse_transform(self.mlp.predict(X))
+
+
 def fit_mlp(alpha, seed, X, y):
+    encoder = LabelEncoder().fit(SUBTYPES)
+    y_int = encoder.transform(y)
     mlp = MLPClassifier(hidden_layer_sizes=(256, 64), alpha=alpha, learning_rate_init=1e-3,
-                        batch_size=64, max_iter=300, early_stopping=False,
+                        batch_size=64, max_iter=300, early_stopping=True,
                         validation_fraction=0.15, n_iter_no_change=15, random_state=seed)
-    weights = compute_sample_weight("balanced", y)
+    weights = compute_sample_weight("balanced", y_int)
     try:
-        mlp.fit(X, y, sample_weight=weights)
+        mlp.fit(X, y_int, sample_weight=weights)
     except TypeError:
         # scikit-learn < 1.7 has no sample_weight for MLPClassifier: fall back to unweighted
-        mlp.fit(X, y)
-    return mlp
+        mlp = MLPClassifier(**mlp.get_params())
+        mlp.fit(X, y_int)
+    return _DecodedMLP(mlp, encoder)
 
 
 def run_logistic(splits):
@@ -161,14 +179,16 @@ def run_pca_logistic(splits):
 
 
 def run_mlp(splits):
+    """Pick alpha by validation macro-F1 averaged over all seeds, then keep those runs."""
     (Xtr, ytr, _), (Xva, yva, _), (Xte, yte, _) = splits["train"], splits["validation"], splits["test"]
-    val = {a: scores(yva, fit_mlp(a, 0, Xtr, ytr).predict(Xva))["macro_f1"] for a in MLP_ALPHA_GRID}
+    runs_by_alpha, val = {}, {}
+    for a in MLP_ALPHA_GRID:
+        models = [fit_mlp(a, seed, Xtr, ytr) for seed in MLP_SEEDS]
+        runs_by_alpha[a] = [(m.predict(Xva), m.predict(Xte)) for m in models]
+        val[a] = float(np.mean([scores(yva, pv)["macro_f1"] for pv, _ in runs_by_alpha[a]]))
     best_alpha = max(val, key=val.get)
-    runs = []
-    for seed in MLP_SEEDS:
-        model = fit_mlp(best_alpha, seed, Xtr, ytr)
-        runs.append((model.predict(Xva), model.predict(Xte)))
-    return runs, {"alpha": best_alpha, "hidden_layers": [256, 64], "seeds": MLP_SEEDS}
+    return runs_by_alpha[best_alpha], {"alpha": best_alpha, "hidden_layers": [256, 64],
+                                       "seeds": MLP_SEEDS, "alpha_chosen_on": "mean val macro-F1 over seeds"}
 
 
 def evaluate_latent(name, Z_train, y_train, Z_val, y_val, Z_test, y_test, out_dir=None):
@@ -241,6 +261,7 @@ def main():
     pred_val, pred_test, params = run_logistic(splits)
     best_params["Logistic regression"] = params
     rows.append({"model": "Logistic regression", "n_features": splits["train"][0].shape[1],
+                 "runs": "1 (deterministic)",
                  "val_macro_f1": scores(yva, pred_val)["macro_f1"],
                  **{f"test_{k}": v for k, v in scores(yte, pred_test).items()}})
     save_test_outputs("Logistic regression", yte, pred_test, args.out_dir)
@@ -249,6 +270,7 @@ def main():
     pred_val, pred_test, params = run_pca_logistic(splits)
     best_params["PCA + logistic regression"] = params
     rows.append({"model": "PCA + logistic regression", "n_features": params["n_components"],
+                 "runs": "1 (deterministic)",
                  "val_macro_f1": scores(yva, pred_val)["macro_f1"],
                  **{f"test_{k}": v for k, v in scores(yte, pred_test).items()}})
     save_test_outputs("PCA + logistic regression", yte, pred_test, args.out_dir)
@@ -257,12 +279,12 @@ def main():
     runs, params = run_mlp(splits)
     best_params["MLP"] = params
     test_runs = [scores(yte, pt) for _, pt in runs]
-    row = {"model": "MLP", "n_features": splits["train"][0].shape[1],
+    row = {"model": "MLP", "n_features": splits["train"][0].shape[1], "runs": f"{len(MLP_SEEDS)} seeds",
            "val_macro_f1": float(np.mean([scores(yva, pv)["macro_f1"] for pv, _ in runs]))}
     for k in ["macro_f1", "accuracy", "balanced_accuracy"]:
         values = [r[k] for r in test_runs]
         row[f"test_{k}"] = float(np.mean(values))
-        row[f"test_{k}_std"] = float(np.std(values))
+        row[f"test_{k}_std"] = float(np.std(values, ddof=1))  # sample std, as in the AE/VAE summary
     rows.append(row)
     save_test_outputs("MLP", yte, runs[0][1], args.out_dir)  # confusion matrix from seed 0
 
@@ -272,10 +294,10 @@ def main():
     (args.out_dir / "best_hyperparameters.json").write_text(json.dumps(best_params, indent=2))
 
     print("\nTest-set results (hyperparameters picked on validation macro-F1):")
-    cols = ["model", "n_features", "val_macro_f1", "test_macro_f1", "test_accuracy",
+    cols = ["model", "n_features", "runs", "val_macro_f1", "test_macro_f1", "test_accuracy",
             "test_balanced_accuracy"]
     print(table[cols].round(3).to_string(index=False))
-    print("MLP: mean over seeds", MLP_SEEDS, "| std of test macro-F1 =",
+    print("MLP: mean over seeds", MLP_SEEDS, "| sample std (ddof=1) of test macro-F1 =",
           round(row["test_macro_f1_std"], 3))
     print("\nSaved:", table_path)
 
