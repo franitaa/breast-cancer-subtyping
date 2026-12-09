@@ -4,3 +4,6 @@ data/processed/
 artifacts/
 __pycache__/
 .DS_Store
+
+/data/processed_proliferation/
+/artifacts_proliferation/
