@@ -157,6 +157,52 @@ class VAE(nn.Module):
         return self.encoder(x)[0]
 
 
+class SupervisedVAE(VAE):
+    """VAE with a classification branch on the latent mean (joint training, nothing frozen).
+
+        x -> encoder -> mu, logvar --(z)--> decoder -> x_hat      (reconstruction branch)
+                         mu ---------> dense classifier -> logits  (diagnosis branch)
+
+    Loss = mean-per-gene squared error + beta * KL / n_genes + lambda * weighted cross-entropy.
+    Dividing the VAE loss by n_genes keeps the reconstruction/KL ratio identical to `VAE`
+    (recon summed over genes + beta * KL) while putting lambda on a readable scale:
+    lambda = 0 trains the plain VAE, larger lambda pulls label information into the latent space.
+    """
+
+    def __init__(self, n_genes, n_classes, hidden_dims=(512, 128), latent_dim=32, dropout=0.2,
+                 batch_norm=True, head_hidden=(128, 64), head_dropout=0.2):
+        super().__init__(n_genes, hidden_dims, latent_dim, dropout, batch_norm)
+        self.n_classes = n_classes
+        dims = [latent_dim, *head_hidden]
+        self.classifier = nn.Sequential(
+            *[DenseBlock(a, b, batch_norm=False, activation="relu", dropout=head_dropout)
+              for a, b in zip(dims[:-1], dims[1:])],
+            DenseBlock(dims[-1], n_classes, batch_norm=False, activation="none"),
+        )
+
+    def forward(self, x):
+        out = super().forward(x)
+        out["logits"] = self.classifier(out["mu"])
+        return out
+
+    def loss(self, x, out, beta=1.0, lam=1.0, y=None, class_weight=None):
+        sq_err = (out["recon"] - x) ** 2
+        recon = sq_err.mean()
+        mu, logvar = out["mu"], out["logvar"]
+        kl = (-0.5 * (1 + logvar - mu ** 2 - logvar.exp()).sum(dim=1)).mean() / self.n_genes
+        ce = nn.functional.cross_entropy(out["logits"], y, weight=class_weight)
+        return {
+            "loss": recon + beta * kl + lam * ce,
+            "recon_mse": recon.detach(),
+            "kl": kl.detach(),
+            "ce": ce.detach(),
+        }
+
+    @torch.no_grad()
+    def predict_logits(self, x):
+        return self.classifier(self.encoder(x)[0])
+
+
 class LatentMLP(nn.Module):
     """One-hidden-layer classifier on frozen latent features: L -> hidden -> n_classes."""
 
