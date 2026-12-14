@@ -9,3 +9,5 @@ __pycache__/
 /artifacts_proliferation/
 /data/processed_no_pam50/
 /artifacts_no_pam50/
+/data/processed_pancancer/
+/artifacts_pancancer/
