@@ -7,3 +7,5 @@ __pycache__/
 
 /data/processed_proliferation/
 /artifacts_proliferation/
+/data/processed_no_pam50/
+/artifacts_no_pam50/

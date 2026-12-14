@@ -1,14 +1,59 @@
+import argparse
+import json
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+import requests
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+
+
+# PAM50 signature genes from Parker et al. (JCO, 2009).
+PAM50_GENES = {
+    "ACTR3B", "ANLN", "BAG1", "BCL2", "BIRC5", "BLVRA", "CCNB1", "CCNE1",
+    "CDC20", "CDC6", "NUF2", "CDH3", "CENPF", "CEP55", "CXXC5", "EGFR",
+    "ERBB2", "ESR1", "EXO1", "FGFR4", "FOXA1", "FOXC1", "GPR160", "GRB7",
+    "KIF2C", "NDC80", "KRT14", "KRT17", "KRT5", "MAPT", "MDM2", "MELK",
+    "MIA", "MKI67", "MLPH", "MMP11", "MYBL2", "MYC", "NAT1", "ORC6L",
+    "PGR", "PHGDH", "PTTG1", "RRM2", "SFRP1", "SLC39A6", "TMEM45B", "TYMS",
+    "UBE2C", "UBE2T",
+}
+PAM50_SYMBOL_ALIASES = {
+    "NUF2": "CDCA1",
+    "NDC80": "KNTC2",
+    "ORC6L": "ORC6",
+}
+PAM50_EXCLUSION_SYMBOLS = PAM50_GENES | set(PAM50_SYMBOL_ALIASES.values())
+
+
 def main():
-    import pandas as pd
-    import numpy as np
-    from pathlib import Path
-    import requests
+    parser = argparse.ArgumentParser(description="Preprocess TCGA-BRCA data.")
+    gene_selection = parser.add_mutually_exclusive_group()
+    gene_selection.add_argument(
+        "--proliferation",
+        action="store_true",
+        help="Add four proliferation genes and write to proliferation output folders.",
+    )
+    gene_selection.add_argument(
+        "--exclude-pam50",
+        action="store_true",
+        help="Remove PAM50 genes from the top 5,000 without replacement.",
+    )
+    args = parser.parse_args()
 
     print("Setup complete")
 
     PROJECT_ROOT = Path(__file__).resolve().parent
     RAW_DIR = PROJECT_ROOT / "data" / "raw"
-    PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
+    output_suffix = (
+        "_proliferation" if args.proliferation
+        else "_no_pam50" if args.exclude_pam50
+        else ""
+    )
+    PROCESSED_DIR = PROJECT_ROOT / "data" / f"processed{output_suffix}"
+    ARTIFACTS_DIR = PROJECT_ROOT / f"artifacts{output_suffix}"
 
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
@@ -165,8 +210,6 @@ def main():
     if patient_ids.has_duplicates:
         raise ValueError("Multiple samples per patient found. Resolve replicates before splitting.")
 
-    from sklearn.model_selection import train_test_split
-
     # First split: 70% training and 30% temporary.
     X_train, X_temp, y_train, y_temp = train_test_split(
         X,
@@ -216,7 +259,6 @@ def main():
             or val_patients & test_patients):
         raise ValueError("Patient overlap detected between splits.")
 
-    ARTIFACTS_DIR = PROJECT_ROOT / "artifacts"
     ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
     print("Project folder:", PROJECT_ROOT)
@@ -293,12 +335,77 @@ def main():
 
     N_GENES = 5000
 
-    selected_genes = (
-        training_gene_variance
-        .sort_values(ascending=False)
-        .head(N_GENES)
-        .index
-    )
+    ranked_genes = training_gene_variance.sort_values(ascending=False)
+    genes_added = []
+    genes_removed = []
+    excluded_pam50_genes = []
+
+    if args.proliferation:
+        original_selected_genes = ranked_genes.head(N_GENES).index
+        already_selected_proliferation_genes = {
+            "BIRC5", "CDC20", "MELK", "MKI67", "NDC80", "RRM2", "UBE2C"
+        }
+        genes_added = ["CCNB1", "CEP55", "PTTG1", "TYMS"]
+
+        genes_removed = [
+            gene for gene in reversed(original_selected_genes)
+            if gene not in already_selected_proliferation_genes
+        ][:4]
+
+        selected_genes = pd.Index([
+            gene for gene in original_selected_genes
+            if gene not in genes_removed
+        ] + genes_added)
+
+        if len(selected_genes) != N_GENES:
+            raise ValueError(
+                f"Final gene count is {len(selected_genes)}, expected {N_GENES}"
+            )
+        if selected_genes.nunique() != N_GENES:
+            raise ValueError("Final gene list contains duplicate genes.")
+
+        proliferation_genes = (
+            already_selected_proliferation_genes | set(genes_added)
+        )
+        missing_proliferation_genes = proliferation_genes - set(selected_genes)
+        if missing_proliferation_genes:
+            raise ValueError(
+                "Missing proliferation genes: "
+                + ", ".join(sorted(missing_proliferation_genes))
+            )
+
+        for gene in genes_added:
+            if gene not in ranked_genes.index:
+                raise ValueError(
+                    f"Added gene not found in TCGA expression data: {gene}"
+                )
+
+        print("Genes added:", genes_added)
+        print("Genes removed:", genes_removed)
+        original_variance_rank = pd.Series(
+            range(1, len(ranked_genes) + 1),
+            index=ranked_genes.index
+        )
+        variance_ranks = original_variance_rank.loc[selected_genes].values
+    elif args.exclude_pam50:
+        original_selected_genes = ranked_genes.head(N_GENES).index
+        is_pam50 = original_selected_genes.isin(PAM50_EXCLUSION_SYMBOLS)
+        excluded_pam50_genes = original_selected_genes[is_pam50].tolist()
+        selected_genes = original_selected_genes[~is_pam50]
+        variance_ranks = np.arange(1, len(original_selected_genes) + 1)[
+            ~is_pam50
+        ]
+
+        print("PAM50 genes removed:", len(excluded_pam50_genes))
+        print("Removed PAM50 genes:", excluded_pam50_genes)
+        if len(excluded_pam50_genes) != 39:
+            print(
+                "WARNING: expected to remove 39 PAM50 genes, "
+                f"but removed {len(excluded_pam50_genes)}."
+            )
+    else:
+        selected_genes = ranked_genes.head(N_GENES).index
+        variance_ranks = range(1, len(selected_genes) + 1)
 
     print("Number of selected genes:", len(selected_genes))
     print("First 10 selected genes:")
@@ -321,7 +428,7 @@ def main():
     selected_genes_df = pd.DataFrame({
         "gene": selected_genes,
         "training_variance": training_gene_variance.loc[selected_genes].values,
-        "variance_rank": range(1, len(selected_genes) + 1)
+        "variance_rank": variance_ranks
     })
 
     selected_genes_path = ARTIFACTS_DIR / "selected_genes_top5000.csv"
@@ -339,8 +446,6 @@ def main():
 
     print("Saved:", selected_genes_path)
     print(selected_genes_df.head())
-
-    from sklearn.preprocessing import StandardScaler
 
     scaler = StandardScaler()
 
@@ -385,8 +490,6 @@ def main():
     print("Missing training values:", X_train_scaled.isna().sum().sum())
     print("Missing validation values:", X_val_scaled.isna().sum().sum())
     print("Missing test values:", X_test_scaled.isna().sum().sum())
-
-    import joblib
 
     scaling_parameters = pd.DataFrame({
         "gene": selected_genes,
@@ -443,8 +546,6 @@ def main():
 
     print("Subtype-label files saved")
 
-    import json
-
     preprocessing_record = {
         "source_cohort": "TCGA-BRCA",
         "expression_dataset": "TCGA.BRCA.sampleMap/HiSeqV2",
@@ -460,10 +561,28 @@ def main():
         "test_samples": int(len(X_test)),
         "original_gene_count": int(X.shape[1]),
         "selected_gene_count": int(len(selected_genes)),
-        "gene_selection": "Top genes by variance calculated on training set only",
+        "gene_selection": (
+            "Top 5000 genes by training-set variance, with four added "
+            "proliferation genes and four lowest-ranked non-proliferation "
+            "genes removed"
+            if args.proliferation
+            else (
+                "Top 5000 genes by training-set variance, then remove "
+                "matching PAM50 genes without replacement"
+                if args.exclude_pam50
+                else "Top 5000 genes by variance calculated on training set only"
+            )
+        ),
         "scaling": "StandardScaler fitted on training set only",
         "random_seed": 42
     }
+
+    if args.proliferation:
+        preprocessing_record["genes_added"] = genes_added
+        preprocessing_record["genes_removed"] = genes_removed
+    elif args.exclude_pam50:
+        preprocessing_record["pam50_gene_count"] = len(PAM50_GENES)
+        preprocessing_record["pam50_genes_removed"] = excluded_pam50_genes
 
     record_path = ARTIFACTS_DIR / "preprocessing_record.json"
 
