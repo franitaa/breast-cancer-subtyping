@@ -1,0 +1,22 @@
+# Tested with Python 3.12 (macOS, Apple MPS). Install with:
+#   python -m pip install -r requirements.txt
+# On Colab the notebook keeps Colab's own torch/numpy/pandas (matched to its CUDA
+# build) and installs only what is missing.
+
+# preprocessing (preprocess_tcga.py)
+pandas==3.1.1
+numpy==2.5.5
+requests==2.34.2
+scikit-learn==1.9.1
+joblib==1.6.0
+pyarrow==26.0.1
+
+# models
+torch==2.15.0
+PyYAML==6.0.4
+matplotlib==3.11.2
+umap-learn==0.6.0
+numba==0.68.1
+
+# notebook
+ipykernel==7.4.0

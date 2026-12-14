@@ -1,0 +1,40 @@
+# Hyperparameters for the AE / VAE PAM50 subtyping experiments.
+# Paths are relative to the repository root.
+
+data:
+  processed_dir: data/processed       # written by preprocess_tcga.py (PR #1); loaded as-is
+  classes: [LumA, LumB, Her2, Basal]  # Normal-like excluded (only 23 samples); fixed order for plots/metrics
+
+model:
+  hidden_dims: [512, 128]   # encoder G -> 512 -> 128 -> latent; decoder mirrors it
+  latent_dim: 32
+  dropout: 0.2              # applied after every hidden layer (not on latent or output)
+  batch_norm: true
+
+train:                      # autoencoder / VAE training
+  optimizer: adam
+  learning_rate: 0.001
+  weight_decay: 0.00001     # small L2 penalty via Adam's weight_decay
+  batch_size: 64
+  max_epochs: 300
+  patience: 20              # early stopping on validation loss
+  min_delta: 0.0
+
+vae:
+  beta_max: 1.0             # final weight on the KL term
+  warmup_epochs: 50         # beta annealed linearly 0 -> beta_max over these epochs
+
+classifier:                 # trained on frozen-encoder latent means
+  logreg_C_grid: [0.01, 0.1, 1.0, 10.0]   # picked by validation macro-F1
+  mlp_hidden: 64
+  mlp_dropout: 0.2
+  mlp_learning_rate: 0.001
+  mlp_weight_decay: 0.0001
+  mlp_batch_size: 64
+  mlp_max_epochs: 300
+  mlp_patience: 20
+
+experiment:
+  models: [ae, vae]
+  seeds: [0, 1, 2]
+  results_dir: results
