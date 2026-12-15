@@ -1,0 +1,47 @@
+data:
+  processed_dir: data/processed_no_pam50
+  classes:
+  - LumA
+  - LumB
+  - Her2
+  - Basal
+model:
+  hidden_dims:
+  - 512
+  - 128
+  latent_dim: 32
+  dropout: 0.2
+  batch_norm: true
+train:
+  optimizer: adam
+  learning_rate: 0.001
+  weight_decay: 1.0e-05
+  batch_size: 64
+  max_epochs: 300
+  patience: 20
+  min_delta: 0.0
+vae:
+  beta_max: 1.0
+  warmup_epochs: 50
+classifier:
+  logreg_C_grid:
+  - 0.01
+  - 0.1
+  - 1.0
+  - 10.0
+  mlp_hidden: 64
+  mlp_dropout: 0.2
+  mlp_learning_rate: 0.001
+  mlp_weight_decay: 0.0001
+  mlp_batch_size: 64
+  mlp_max_epochs: 300
+  mlp_patience: 20
+experiment:
+  models:
+  - ae
+  - vae
+  seeds:
+  - 0
+  - 1
+  - 2
+  results_dir: results

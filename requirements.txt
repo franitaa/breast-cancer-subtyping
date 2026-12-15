@@ -16,6 +16,7 @@ torch==2.15.0
 PyYAML==6.0.4
 matplotlib==3.11.2
 umap-learn==0.6.0
+lifelines==0.30.3
 numba==0.68.1
 
 # notebook
