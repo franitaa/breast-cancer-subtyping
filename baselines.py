@@ -20,6 +20,11 @@ Models (hyperparameters picked on the validation set by macro-F1, scored once on
        validation macro-F1 averaged over the seeds)
 
 Logistic regression and PCA + logistic regression are deterministic: one run each, no std.
+The MLP uses early stopping (15% of the training set held out per fit, patience 15).
+
+All logistic regressions (here, in evaluate_latent and in beyond_pam50.py) pick C with
+select_C(): LR_C_GRID, extended downward by factors of 10 while the smallest C tried is
+strictly the best (down to 1e-8). A warning is printed if the chosen C is still at an edge.
 
 The VAE can be scored with exactly the same protocol:
     from baselines import evaluate_latent
@@ -49,7 +54,7 @@ from sklearn.utils.class_weight import compute_sample_weight
 SUBTYPES = ["LumA", "LumB", "Her2", "Basal"]
 PROJECT_ROOT = Path(__file__).resolve().parent
 
-LR_C_GRID = [0.001, 0.01, 0.1, 1.0]
+LR_C_GRID = [1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0]
 PCA_DIM_GRID = [8, 16, 32, 64, 128]
 MLP_ALPHA_GRID = [1e-4, 1e-3, 1e-2, 1e-1]
 MLP_SEEDS = [0, 1, 2]
@@ -124,6 +129,30 @@ def logistic(C, seed=0):
     return LogisticRegression(C=C, class_weight="balanced", max_iter=5000, random_state=seed)
 
 
+def check_grid_edge(name, C, grid=None):
+    """Warn when the selected C sits at the edge of the grid (the optimum may lie outside it)."""
+    grid = LR_C_GRID if grid is None else grid
+    if C in (min(grid), max(grid)):
+        print(f"  WARNING [{name}]: selected C={C:g} is at the edge of the grid "
+              f"{[float(f'{c:g}') for c in sorted(grid)]}")
+
+
+def select_C(val_score, name="", floor=1e-8, warn=True):
+    """Pick C by validation score. Starts from LR_C_GRID and, while the smallest C tried is
+    strictly better than the next one, keeps adding C/10 (down to `floor`).
+    val_score(C) must return the validation macro-F1. Returns (best_C, {C: score})."""
+    val = {C: val_score(C) for C in LR_C_GRID}
+    while True:
+        Cs = sorted(val)
+        best = max(Cs, key=lambda c: (val[c], -c))  # ties: smallest C, as before
+        if best == Cs[0] and val[Cs[0]] > val[Cs[1]] and Cs[0] / 10 >= floor:
+            val[Cs[0] / 10] = val_score(Cs[0] / 10)
+            continue
+        if warn:
+            check_grid_edge(name, best, list(val))
+        return best, val
+
+
 class _DecodedMLP:
     """MLP trained on integer labels (works around a scikit-learn 1.6 early-stopping bug
     with string labels) that still predicts subtype names."""
@@ -153,8 +182,8 @@ def fit_mlp(alpha, seed, X, y):
 
 def run_logistic(splits):
     (Xtr, ytr, _), (Xva, yva, _), (Xte, yte, _) = splits["train"], splits["validation"], splits["test"]
-    val = {C: scores(yva, logistic(C).fit(Xtr, ytr).predict(Xva))["macro_f1"] for C in LR_C_GRID}
-    best_C = max(val, key=val.get)
+    best_C, _ = select_C(lambda C: scores(yva, logistic(C).fit(Xtr, ytr).predict(Xva))["macro_f1"],
+                         "Logistic regression")
     model = logistic(best_C).fit(Xtr, ytr)
     return model.predict(Xva), model.predict(Xte), {"C": best_C}
 
@@ -166,11 +195,12 @@ def run_pca_logistic(splits):
     for dim in [d for d in PCA_DIM_GRID if d <= max_dim]:
         pca = PCA(n_components=dim, random_state=0).fit(Xtr)
         Ztr, Zva = pca.transform(Xtr), pca.transform(Xva)
-        for C in LR_C_GRID:
-            f1 = scores(yva, logistic(C).fit(Ztr, ytr).predict(Zva))["macro_f1"]
-            if f1 > best_f1:
-                best, best_f1 = (dim, C), f1
+        C, val = select_C(lambda C: scores(yva, logistic(C).fit(Ztr, ytr).predict(Zva))["macro_f1"],
+                          warn=False)
+        if val[C] > best_f1:
+            best, best_f1, best_grid = (dim, C), val[C], list(val)
     dim, C = best
+    check_grid_edge(f"PCA {dim} + logistic regression", C, best_grid)
     pca = PCA(n_components=dim, random_state=0).fit(Xtr)
     model = logistic(C).fit(pca.transform(Xtr), ytr)
     return (model.predict(pca.transform(Xva)), model.predict(pca.transform(Xte)),
@@ -193,12 +223,12 @@ def run_mlp(splits):
 
 def evaluate_latent(name, Z_train, y_train, Z_val, y_val, Z_test, y_test, out_dir=None):
     """Score any learned representation (e.g. VAE mu) with the same protocol as PCA + LR."""
-    val = {C: scores(y_val, logistic(C).fit(Z_train, y_train).predict(Z_val))["macro_f1"]
-           for C in LR_C_GRID}
-    best_C = max(val, key=val.get)
+    best_C, val = select_C(
+        lambda C: scores(y_val, logistic(C).fit(Z_train, y_train).predict(Z_val))["macro_f1"], name)
     model = logistic(best_C).fit(Z_train, y_train)
     pred_test = model.predict(Z_test)
-    row = {"model": name, "n_features": Z_train.shape[1], "best_C": best_C,
+    row = {"model": name, "n_features": Z_train.shape[1], "runs": "1 (deterministic)",
+           "best_C": best_C,
            "val_macro_f1": val[best_C],
            **{f"test_{k}": v for k, v in scores(y_test, pred_test).items()}}
     if out_dir is not None:
@@ -261,7 +291,7 @@ def main():
     pred_val, pred_test, params = run_logistic(splits)
     best_params["Logistic regression"] = params
     rows.append({"model": "Logistic regression", "n_features": splits["train"][0].shape[1],
-                 "runs": "1 (deterministic)",
+                 "runs": "1 (deterministic)", "best_C": params["C"],
                  "val_macro_f1": scores(yva, pred_val)["macro_f1"],
                  **{f"test_{k}": v for k, v in scores(yte, pred_test).items()}})
     save_test_outputs("Logistic regression", yte, pred_test, args.out_dir)
@@ -270,7 +300,7 @@ def main():
     pred_val, pred_test, params = run_pca_logistic(splits)
     best_params["PCA + logistic regression"] = params
     rows.append({"model": "PCA + logistic regression", "n_features": params["n_components"],
-                 "runs": "1 (deterministic)",
+                 "runs": "1 (deterministic)", "best_C": params["C"],
                  "val_macro_f1": scores(yva, pred_val)["macro_f1"],
                  **{f"test_{k}": v for k, v in scores(yte, pred_test).items()}})
     save_test_outputs("PCA + logistic regression", yte, pred_test, args.out_dir)
@@ -279,7 +309,8 @@ def main():
     runs, params = run_mlp(splits)
     best_params["MLP"] = params
     test_runs = [scores(yte, pt) for _, pt in runs]
-    row = {"model": "MLP", "n_features": splits["train"][0].shape[1], "runs": f"{len(MLP_SEEDS)} seeds",
+    row = {"model": "MLP", "n_features": splits["train"][0].shape[1],
+           "runs": f"{len(MLP_SEEDS)} seeds", "best_C": "-",
            "val_macro_f1": float(np.mean([scores(yva, pv)["macro_f1"] for pv, _ in runs]))}
     for k in ["macro_f1", "accuracy", "balanced_accuracy"]:
         values = [r[k] for r in test_runs]
@@ -294,7 +325,7 @@ def main():
     (args.out_dir / "best_hyperparameters.json").write_text(json.dumps(best_params, indent=2))
 
     print("\nTest-set results (hyperparameters picked on validation macro-F1):")
-    cols = ["model", "n_features", "runs", "val_macro_f1", "test_macro_f1", "test_accuracy",
+    cols = ["model", "n_features", "runs", "best_C", "val_macro_f1", "test_macro_f1", "test_accuracy",
             "test_balanced_accuracy"]
     print(table[cols].round(3).to_string(index=False))
     print("MLP: mean over seeds", MLP_SEEDS, "| sample std (ddof=1) of test macro-F1 =",
