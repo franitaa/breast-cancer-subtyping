@@ -2,7 +2,9 @@
 data/raw/
 data/processed/
 artifacts/
+results/
 __pycache__/
+.ipynb_checkpoints/
 .DS_Store
 
 /data/processed_proliferation/
