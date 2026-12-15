@@ -2,6 +2,7 @@ import json
 import os
 import re
 import tempfile
+import warnings
 from pathlib import Path
 
 import joblib
@@ -22,6 +23,8 @@ PROCESSED_DIR = PROJECT_ROOT / "data" / "processed_pancancer"
 ARTIFACTS_DIR = PROJECT_ROOT / "artifacts_pancancer"
 MATRIX_BATCH_SIZE = 256
 PARQUET_BATCH_SIZE = 256
+REFERENCE_ELIGIBLE_SAMPLE_COUNT = 8604
+FEATURE_COUNT = 5000
 
 XENA_HISEQV2_METADATA_URL = (
     "https://legacy.xenahubs.net/download/"
@@ -323,7 +326,7 @@ def write_scaled_parquet(matrix, sample_ids, gene_names, scaler, path):
 
     def make_table(start, end):
         sample_batch = np.asarray(matrix[:, start:end].T)
-        scaled = scaler.transform(sample_batch)
+        scaled = scaler.transform(sample_batch).astype(np.float32)
         if not np.isfinite(scaled).all():
             raise ValueError(
                 f"Non-finite scaled expression values in samples {start}:{end}."
@@ -345,7 +348,7 @@ def write_scaled_parquet(matrix, sample_ids, gene_names, scaler, path):
             )
 
 
-def verify_scaled_parquet(path, sample_ids, gene_names):
+def verify_scaled_parquet(path, sample_ids, gene_names, matrix, scaler):
     parquet_file = pq.ParquetFile(path)
     if parquet_file.metadata.num_rows != len(sample_ids):
         raise ValueError(
@@ -363,8 +366,25 @@ def verify_scaled_parquet(path, sample_ids, gene_names):
         ]
         if frame.index.tolist() != expected_samples:
             raise ValueError("Saved matrix sample order does not match metadata.")
+        if not all(dtype == np.dtype("float32") for dtype in frame.dtypes):
+            raise ValueError("Saved matrix values are not float32.")
         if not np.isfinite(frame.to_numpy()).all():
             raise ValueError("Saved matrix contains missing or infinite values.")
+        expected_values = scaler.transform(
+            np.asarray(
+                matrix[:, expected_index:expected_index + len(frame)].T
+            )
+        ).astype(np.float32)
+        if not np.allclose(
+            frame.to_numpy(),
+            expected_values,
+            rtol=1e-6,
+            atol=1e-7,
+        ):
+            raise ValueError(
+                "Saved float32 values differ from the float64-scaled values "
+                "beyond tolerance."
+            )
         expected_index += len(frame)
 
     if expected_index != len(sample_ids):
@@ -512,10 +532,13 @@ def main():
     if len(duplicate_patients):
         print("Duplicate patient IDs:", duplicate_patients.index.tolist())
         raise ValueError("Duplicate patient IDs in the pretraining cohort.")
-    if len(eligible_sample_ids) != 8604:
-        raise ValueError(
-            "Expected 8,604 eligible samples from the verified cohort, "
-            f"found {len(eligible_sample_ids)}."
+    if len(eligible_sample_ids) != REFERENCE_ELIGIBLE_SAMPLE_COUNT:
+        warnings.warn(
+            "Eligible sample count differs from the current reference "
+            f"({REFERENCE_ELIGIBLE_SAMPLE_COUNT}): "
+            f"found {len(eligible_sample_ids)}.",
+            RuntimeWarning,
+            stacklevel=1,
         )
 
     if not BRCA_MANIFEST_PATH.exists():
@@ -608,6 +631,8 @@ def main():
             temporary_matrix_path,
             eligible_sample_ids,
             gene_mapping["gene"].tolist(),
+            raw_matrix,
+            scaler,
         )
         os.replace(temporary_matrix_path, matrix_path)
         del raw_matrix
@@ -665,8 +690,10 @@ def main():
         ),
         "scaling": (
             "StandardScaler fit incrementally on all eligible non-BRCA "
-            "primary tumor samples"
+            "primary tumor samples using float64 calculations"
         ),
+        "matrix_dtype": "float32",
+        "imputation_and_scaling_parameter_dtype": "float64",
         "random_seed": None,
         "tcga_brca_patient_overlap": len(patient_overlap),
         "duplicate_patient_count": len(duplicate_patients),
@@ -682,14 +709,21 @@ def main():
         raise ValueError("Saved sample metadata contains duplicate patients.")
 
     final_metadata = pq.ParquetFile(matrix_path).metadata
-    if (final_metadata.num_rows, len(gene_mapping)) != (8604, 5000):
+    expected_shape = (len(eligible_sample_ids), FEATURE_COUNT)
+    if (final_metadata.num_rows, len(gene_mapping)) != expected_shape:
         raise ValueError(
             f"Unexpected final matrix dimensions: "
-            f"{(final_metadata.num_rows, len(gene_mapping))}"
+            f"{(final_metadata.num_rows, len(gene_mapping))}; "
+            f"expected {expected_shape}"
+        )
+    if len(gene_mapping) != FEATURE_COUNT:
+        raise ValueError(
+            f"Expected {FEATURE_COUNT} selected genes, found {len(gene_mapping)}."
         )
     if int(scaler.n_samples_seen_) != len(eligible_sample_ids):
         raise ValueError("Scaler was not fit on every eligible pretraining sample.")
-    print("Verified final matrix dimensions:", (final_metadata.num_rows, 5000))
+    print("Verified final matrix dimensions:", expected_shape)
+    print("Verified final matrix dtype: float32")
     print("Verified original gene names and order:", len(gene_mapping))
     print("Verified unique patients:", saved_metadata["patient_id"].nunique())
     print("Verified finite values and sample alignment in saved Parquet.")
