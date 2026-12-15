@@ -16,12 +16,17 @@ Everything is saved to results/beyond_pam50/.
    configs/default.yaml exists, configs/no_pam50.yaml, so the AE/VAE can be
    retrained without PAM50 genes:
        python -m src.train --config configs/no_pam50.yaml
+   (configs/no_pam50.yaml is generated locally: don't commit it.)
+   Interpretation: genes co-expressed with the PAM50 genes (ER targets, mitotic genes)
+   carry the same signal, so a small drop shows the signal is redundant, not that our
+   labels are independent of the PAM50 genes.
 
 2. Proliferation and Luminal A/B errors
    Luminal B tumors proliferate more than Luminal A (clinically: Ki-67). We score
    each test tumor with the mean expression of the 11-gene proliferation signature
    used with PAM50 (Nielsen et al., 2010) and plot it for LumA and LumB, marking
-   the tumors logistic regression misclassifies.
+   the tumors logistic regression misclassifies. Mann-Whitney U tests compare LumA vs
+   LumB, and misclassified vs correctly classified tumors within each subtype.
 
 3. Clinical (IHC) subtypes, defined independently of gene expression
    From the clinical matrix, each tumor gets an immunohistochemistry group from its
@@ -29,6 +34,10 @@ Everything is saved to results/beyond_pam50/.
    ask how well each representation predicts it: the PAM50 label alone, all genes,
    genes without PAM50, and PCA. A learned latent can be added with
    evaluate_representation() (see the bottom of this docstring).
+
+Uncertainty: every test macro-F1 comes with a 95% bootstrap CI (2,000 resamples of the
+test set), and comparisons use a paired bootstrap (same resampled tumors for both models)
+for the difference against a reference row. All logistic regressions pick C with baselines.select_C().
 
 Scoring a learned latent (e.g. the VAE mean) on the IHC task, from Python:
     from beyond_pam50 import load_ihc_task, evaluate_representation
@@ -46,13 +55,15 @@ import numpy as np
 import pandas as pd
 from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression
+from scipy.stats import mannwhitneyu
 from sklearn.metrics import accuracy_score, f1_score, recall_score
 
-from baselines import LR_C_GRID, SUBTYPES, load_data
+from baselines import SUBTYPES, load_data, select_C
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 SPLITS = ["train", "validation", "test"]
 PCA_DIM = 32
+N_BOOT = 2000
 
 # The 50 PAM50 genes (Parker et al., 2009), with older symbols used in some datasets.
 PAM50_GENES = {
@@ -95,21 +106,63 @@ def gene_columns(data_dir):
     return pd.read_parquet(data_dir / "X_train_scaled.parquet").columns.tolist()
 
 
-def tune_logistic(Xtr, ytr, Xva, yva, labels):
-    """Class-weighted logistic regression, C picked by validation macro-F1."""
-    best_C, best_f1 = None, -1.0
-    grid = LR_C_GRID if Xtr.shape[1] > 100 else sorted(set(LR_C_GRID) | {10.0, 100.0})
-    for C in grid:
+def tune_logistic(Xtr, ytr, Xva, yva, labels, name=""):
+    """Class-weighted logistic regression, C picked by validation macro-F1 (baselines.select_C)."""
+    def val_f1(C):
         model = LogisticRegression(C=C, class_weight="balanced", max_iter=5000, random_state=0)
-        model.fit(Xtr, ytr)
-        f1 = f1_score(yva, model.predict(Xva), labels=labels, average="macro")
-        if f1 > best_f1:
-            best_C, best_f1 = C, f1
+        return f1_score(yva, model.fit(Xtr, ytr).predict(Xva), labels=labels, average="macro")
+    best_C, val = select_C(val_f1, name or f"{Xtr.shape[1]} features")
+    best_f1 = val[best_C]
     model = LogisticRegression(C=best_C, class_weight="balanced", max_iter=5000, random_state=0)
     return model.fit(Xtr, ytr), best_C, best_f1
 
 
-def score_row(name, condition, n_features, y_true, y_pred, labels, best_C, val_f1):
+def _macro_f1_and_recall(cm):
+    """Macro-F1 and per-class recall from confusion matrices of shape (..., k, k)."""
+    tp = np.diagonal(cm, axis1=-2, axis2=-1).astype(float)
+    support, predicted = cm.sum(axis=-1), cm.sum(axis=-2)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        f1 = np.where(support + predicted > 0, 2 * tp / (support + predicted), 0.0)
+        recall = np.where(support > 0, tp / support, 0.0)
+    return f1.mean(axis=-1), recall
+
+
+def _boot_confusions(y_true, y_pred, labels, idx):
+    """Confusion matrices for each bootstrap resample (rows of idx)."""
+    code = {label: i for i, label in enumerate(labels)}
+    k = len(labels)
+    t = np.array([code.get(v, -1) for v in y_true])
+    p = np.array([code.get(v, -1) for v in y_pred])
+    t, p = t[idx], p[idx]
+    ok = (t >= 0) & (p >= 0)
+    flat = np.where(ok, t * k + p, k * k)
+    counts = np.apply_along_axis(np.bincount, 1, flat, minlength=k * k + 1)[:, :k * k]
+    return counts.reshape(len(idx), k, k)
+
+
+def bootstrap(y_true, y_pred, labels, ref_pred=None, focus=None, n_boot=N_BOOT, seed=0):
+    """95% CI of test macro-F1 and, if ref_pred is given, of the paired difference
+    (this model minus the reference) on the same resampled tumors."""
+    idx = np.random.default_rng(seed).integers(0, len(y_true), (n_boot, len(y_true)))
+    f1, rec = _macro_f1_and_recall(_boot_confusions(y_true, y_pred, labels, idx))
+    out = {"test_macro_f1_ci_low": np.percentile(f1, 2.5),
+           "test_macro_f1_ci_high": np.percentile(f1, 97.5)}
+    if ref_pred is not None:
+        f1_ref, rec_ref = _macro_f1_and_recall(_boot_confusions(y_true, ref_pred, labels, idx))
+        d = f1 - f1_ref
+        out.update({"delta_vs_ref": f1_score(y_true, y_pred, labels=labels, average="macro")
+                    - f1_score(y_true, ref_pred, labels=labels, average="macro"),
+                    "delta_ci_low": np.percentile(d, 2.5), "delta_ci_high": np.percentile(d, 97.5)})
+        if focus is not None:
+            j = labels.index(focus)
+            dr = rec[:, j] - rec_ref[:, j]
+            out.update({f"delta_recall_{focus}_ci_low": np.percentile(dr, 2.5),
+                        f"delta_recall_{focus}_ci_high": np.percentile(dr, 97.5)})
+    return {k: round(float(v), 4) for k, v in out.items()}
+
+
+def score_row(name, condition, n_features, y_true, y_pred, labels, best_C, val_f1,
+              ref_pred=None, ref_name=None, focus=None):
     row = {
         "representation": name, "genes": condition, "n_features": n_features,
         "best_C": best_C, "val_macro_f1": round(val_f1, 4),
@@ -119,7 +172,22 @@ def score_row(name, condition, n_features, y_true, y_pred, labels, best_C, val_f
     recalls = recall_score(y_true, y_pred, labels=labels, average=None, zero_division=0)
     for label, r in zip(labels, recalls):
         row[f"recall_{label}"] = round(r, 3)
+    row.update(bootstrap(np.asarray(y_true), np.asarray(y_pred), labels,
+                         None if ref_pred is None else np.asarray(ref_pred), focus))
+    row["reference"] = ref_name or "-"
+    if ref_pred is not None:
+        row["test_predictions_changed"] = int((np.asarray(y_pred) != np.asarray(ref_pred)).sum())
     return row
+
+
+def print_table(table, labels):
+    cols = ["representation", "genes", "n_features", "best_C", "test_macro_f1",
+            "test_macro_f1_ci_low", "test_macro_f1_ci_high", "test_accuracy"]
+    cols += [f"recall_{g}" for g in labels]
+    cols += [c for c in ["reference", "delta_vs_ref", "delta_ci_low", "delta_ci_high",
+                         "test_predictions_changed"] if c in table]
+    with pd.option_context("display.width", 250, "display.max_columns", 30):
+        print(table[cols].to_string(index=False))
 
 
 # ---------------------------------------------------------------- 1. ablation
@@ -137,21 +205,27 @@ def run_ablation(data_dir, out_dir, write_reduced=True):
     keep = np.array([g not in pam50_cols for g in genes])
 
     (Xtr, ytr, _), (Xva, yva, _), (Xte, yte, _) = (splits[s] for s in SPLITS)
-    rows = []
+    rows, ref = [], {}
+    pca_name = f"PCA ({PCA_DIM}) + logistic regression"
     for condition, mask in [("all genes", np.ones_like(keep)), ("without PAM50 genes", keep)]:
         tr, va, te = Xtr[:, mask], Xva[:, mask], Xte[:, mask]
-        model, C, vf1 = tune_logistic(tr, ytr, va, yva, SUBTYPES)
-        rows.append(score_row("Logistic regression", condition, tr.shape[1],
-                              yte, model.predict(te), SUBTYPES, C, vf1))
+        is_ref = condition == "all genes"
+        model, C, vf1 = tune_logistic(tr, ytr, va, yva, SUBTYPES, f"LR, {condition}")
+        pred = model.predict(te)
+        rows.append(score_row("Logistic regression", condition, tr.shape[1], yte, pred, SUBTYPES,
+                              C, vf1, None if is_ref else ref["lr"], None if is_ref else "all genes"))
+        ref.setdefault("lr", pred)
         pca = PCA(n_components=PCA_DIM, random_state=0).fit(tr)
-        model, C, vf1 = tune_logistic(pca.transform(tr), ytr, pca.transform(va), yva, SUBTYPES)
-        rows.append(score_row(f"PCA ({PCA_DIM}) + logistic regression", condition, PCA_DIM,
-                              yte, model.predict(pca.transform(te)), SUBTYPES, C, vf1))
+        model, C, vf1 = tune_logistic(pca.transform(tr), ytr, pca.transform(va), yva, SUBTYPES,
+                                      f"PCA, {condition}")
+        pred = model.predict(pca.transform(te))
+        rows.append(score_row(pca_name, condition, PCA_DIM, yte, pred, SUBTYPES, C, vf1,
+                              None if is_ref else ref["pca"], None if is_ref else "all genes"))
+        ref.setdefault("pca", pred)
 
     table = pd.DataFrame(rows)
     table.to_csv(out_dir / "ablation_results.csv", index=False)
-    print(table[["representation", "genes", "n_features", "test_macro_f1", "test_accuracy"]
-                + [f"recall_{s}" for s in SUBTYPES]].to_string(index=False))
+    print_table(table, SUBTYPES)
     plot_ablation(table, out_dir / "ablation_macro_f1.png")
 
     if write_reduced:
@@ -203,7 +277,11 @@ def write_reduced_dataset(data_dir, drop_cols):
         text = re.sub(r"processed_dir:\s*\S+", "processed_dir: data/processed_no_pam50", text)
         text = re.sub(r"results_dir:\s*\S+", "results_dir: results/no_pam50", text)
         (PROJECT_ROOT / "configs" / "no_pam50.yaml").write_text(text)
-        print("Saved configs/no_pam50.yaml -> python -m src.train --config configs/no_pam50.yaml")
+        print("Saved configs/no_pam50.yaml (generated locally, don't commit it) ->"
+              " python -m src.train --config configs/no_pam50.yaml")
+    else:
+        print(f"WARNING: {default_cfg} not found, so configs/no_pam50.yaml was not written. "
+              "Copy the AE/VAE config and set processed_dir: data/processed_no_pam50.")
 
 
 # ---------------------------------------------------------------- 2. proliferation
@@ -221,7 +299,7 @@ def run_proliferation(data_dir, out_dir):
     idx = [genes.index(c) for c in found.values()]
 
     (Xtr, ytr, _), (Xva, yva, _), (Xte, yte, ids) = (splits[s] for s in SPLITS)
-    model, C, _ = tune_logistic(Xtr, ytr, Xva, yva, SUBTYPES)
+    model, C, _ = tune_logistic(Xtr, ytr, Xva, yva, SUBTYPES, "LR, all genes")
     pred = model.predict(Xte)
     score = Xte[:, idx].mean(axis=1)
 
@@ -235,8 +313,34 @@ def run_proliferation(data_dir, out_dir):
                   .groupby("group")["proliferation_score"].agg(["count", "mean"]).round(3))
     print(summary.to_string())
     summary.to_csv(out_dir / "proliferation_summary.csv")
+
+    tests = [mann_whitney("True LumA vs true LumB", lum[lum["true"] == "LumA"]["proliferation_score"],
+                          lum[lum["true"] == "LumB"]["proliferation_score"])]
+    for subtype in ["LumA", "LumB"]:
+        d = lum[lum["true"] == subtype]
+        tests.append(mann_whitney(f"True {subtype}: misclassified vs correct",
+                                  d[~d["correct"]]["proliferation_score"],
+                                  d[d["correct"]]["proliferation_score"]))
+    tests = pd.DataFrame(tests)
+    tests.to_csv(out_dir / "proliferation_tests.csv", index=False)
+    print("\nMann-Whitney U tests (two-sided):")
+    print(tests.to_string(index=False))
+
     plot_proliferation(lum, out_dir / "proliferation_luminal_errors.png")
     return summary
+
+
+def mann_whitney(name, a, b):
+    """Two-sided Mann-Whitney U test with the rank-biserial effect size."""
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    row = {"comparison": name, "n_1": len(a), "n_2": len(b),
+           "median_1": round(float(np.median(a)), 3) if len(a) else np.nan,
+           "median_2": round(float(np.median(b)), 3) if len(b) else np.nan}
+    if len(a) == 0 or len(b) == 0:
+        return {**row, "U": np.nan, "p_value": np.nan, "rank_biserial": np.nan}
+    res = mannwhitneyu(a, b, alternative="two-sided")
+    return {**row, "U": float(res.statistic), "p_value": float(f"{res.pvalue:.3g}"),
+            "rank_biserial": round(float(2 * res.statistic / (len(a) * len(b)) - 1), 3)}
 
 
 def plot_proliferation(lum, path):
@@ -357,8 +461,22 @@ def evaluate_representation(name, Z_train, Z_val, Z_test, task, condition="-"):
     """Score any representation (all rows of each split, in X_*_scaled order) on the IHC task."""
     Zs = [np.asarray(Z)[task[s]["keep"]] for Z, s in zip([Z_train, Z_val, Z_test], SPLITS)]
     y = [task[s]["ihc"] for s in SPLITS]
-    model, C, vf1 = tune_logistic(Zs[0], y[0], Zs[1], y[1], IHC_GROUPS)
-    return score_row(name, condition, Zs[0].shape[1], y[2], model.predict(Zs[2]), IHC_GROUPS, C, vf1)
+    model, C, vf1 = tune_logistic(Zs[0], y[0], Zs[1], y[1], IHC_GROUPS, name)
+    return score_row(name, condition, Zs[0].shape[1], y[2], model.predict(Zs[2]), IHC_GROUPS, C, vf1,
+                     ref_pred=pam50_label_predictions(task), ref_name="PAM50 label only",
+                     focus="HER2+")
+
+
+def pam50_onehot(task):
+    return [np.stack([(task[s]["pam50"] == c).astype(float) for c in SUBTYPES], axis=1)
+            for s in SPLITS]
+
+
+def pam50_label_predictions(task):
+    """Test predictions of the IHC group from the PAM50 label alone (the reference row)."""
+    onehot, y = pam50_onehot(task), [task[s]["ihc"] for s in SPLITS]
+    model, _, _ = tune_logistic(onehot[0], y[0], onehot[1], y[1], IHC_GROUPS, "PAM50 label")
+    return model.predict(onehot[2])
 
 
 def run_ihc(data_dir, out_dir, clinical_path):
@@ -379,25 +497,26 @@ def run_ihc(data_dir, out_dir, clinical_path):
 
     rows = []
     # PAM50 label alone (one-hot) as the predictor
-    onehot = [np.stack([(task[s]["pam50"] == c).astype(float) for c in SUBTYPES], axis=1) for s in SPLITS]
+    onehot = pam50_onehot(task)
     y = [task[s]["ihc"] for s in SPLITS]
-    model, C, vf1 = tune_logistic(onehot[0], y[0], onehot[1], y[1], IHC_GROUPS)
-    rows.append(score_row("PAM50 label only", "-", len(SUBTYPES), y[2], model.predict(onehot[2]),
-                          IHC_GROUPS, C, vf1))
+    model, C, vf1 = tune_logistic(onehot[0], y[0], onehot[1], y[1], IHC_GROUPS, "PAM50 label")
+    ref_pred = model.predict(onehot[2])
+    rows.append(score_row("PAM50 label only", "-", len(SUBTYPES), y[2], ref_pred, IHC_GROUPS, C, vf1))
+    cmp = {"ref_pred": ref_pred, "ref_name": "PAM50 label only", "focus": "HER2+"}
 
     genes = task["train"]["genes"]
     pam50_cols = set(find_genes(genes, PAM50_GENES).values())
     keep = np.array([g not in pam50_cols for g in genes])
     for condition, mask in [("all genes", np.ones_like(keep)), ("without PAM50 genes", keep)]:
         X = [task[s]["X"][:, mask] for s in SPLITS]
-        model, C, vf1 = tune_logistic(X[0], y[0], X[1], y[1], IHC_GROUPS)
+        model, C, vf1 = tune_logistic(X[0], y[0], X[1], y[1], IHC_GROUPS, f"LR, {condition}")
         rows.append(score_row("Logistic regression", condition, X[0].shape[1], y[2], model.predict(X[2]),
-                              IHC_GROUPS, C, vf1))
+                              IHC_GROUPS, C, vf1, **cmp))
         pca = PCA(n_components=PCA_DIM, random_state=0).fit(X[0])
         Z = [pca.transform(x) for x in X]
-        model, C, vf1 = tune_logistic(Z[0], y[0], Z[1], y[1], IHC_GROUPS)
+        model, C, vf1 = tune_logistic(Z[0], y[0], Z[1], y[1], IHC_GROUPS, f"PCA, {condition}")
         rows.append(score_row(f"PCA ({PCA_DIM}) + logistic regression", condition, PCA_DIM, y[2],
-                              model.predict(Z[2]), IHC_GROUPS, C, vf1))
+                              model.predict(Z[2]), IHC_GROUPS, C, vf1, **cmp))
 
     # Receptor genes only: the mRNA of the genes whose proteins IHC stains (plus GRB7, on the ERBB2 amplicon)
     receptor = find_genes(genes, {"ESR1": [], "PGR": [], "ERBB2": [], "GRB7": []})
@@ -405,24 +524,25 @@ def run_ihc(data_dir, out_dir, clinical_path):
     if receptor:
         ridx = [genes.index(c) for c in receptor.values()]
         R = [task[s]["X"][:, ridx] for s in SPLITS]
-        model, C, vf1 = tune_logistic(R[0], y[0], R[1], y[1], IHC_GROUPS)
+        model, C, vf1 = tune_logistic(R[0], y[0], R[1], y[1], IHC_GROUPS, "receptor genes")
         rows.append(score_row("Receptor genes only", "+".join(receptor), len(ridx), y[2],
-                              model.predict(R[2]), IHC_GROUPS, C, vf1))
+                              model.predict(R[2]), IHC_GROUPS, C, vf1, **cmp))
         RP = [np.hstack([r, o]) for r, o in zip(R, onehot)]
-        model, C, vf1 = tune_logistic(RP[0], y[0], RP[1], y[1], IHC_GROUPS)
+        model, C, vf1 = tune_logistic(RP[0], y[0], RP[1], y[1], IHC_GROUPS, "PAM50 + receptor genes")
         rows.append(score_row("PAM50 label + receptor genes", "+".join(receptor), RP[0].shape[1], y[2],
-                              model.predict(RP[2]), IHC_GROUPS, C, vf1))
+                              model.predict(RP[2]), IHC_GROUPS, C, vf1, **cmp))
 
     # PAM50 label + all genes (the label adds what PAM50 knows; the genes add what it discards)
     XP = [np.hstack([task[s]["X"], o]) for s, o in zip(SPLITS, onehot)]
-    model, C, vf1 = tune_logistic(XP[0], y[0], XP[1], y[1], IHC_GROUPS)
+    model, C, vf1 = tune_logistic(XP[0], y[0], XP[1], y[1], IHC_GROUPS, "PAM50 + all genes")
     rows.append(score_row("PAM50 label + logistic regression", "all genes", XP[0].shape[1], y[2],
-                          model.predict(XP[2]), IHC_GROUPS, C, vf1))
+                          model.predict(XP[2]), IHC_GROUPS, C, vf1, **cmp))
 
     table = pd.DataFrame(rows)
     table.to_csv(out_dir / "ihc_results.csv", index=False)
-    print(table[["representation", "genes", "n_features", "test_macro_f1", "test_accuracy"]
-                + [f"recall_{g}" for g in IHC_GROUPS]].to_string(index=False))
+    print("Macro-F1 with 95% bootstrap CI; delta = paired bootstrap difference vs the PAM50 label"
+          " (HER2+ recall difference CI in ihc_results.csv)")
+    print_table(table, IHC_GROUPS)
     return table
 
 
