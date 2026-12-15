@@ -248,7 +248,11 @@ def main():
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     ap.add_argument("--results-dir", default="results/supervised")
     ap.add_argument("--max-epochs", type=int)
+    ap.add_argument("--lam", type=float, help="fixed lambda (skips CV selection; use with --beta)")
+    ap.add_argument("--beta", type=float, help="fixed beta (skips CV selection; use with --lam)")
     args = ap.parse_args()
+    if (args.lam is None) != (args.beta is None):
+        ap.error("--lam and --beta must be given together")
 
     cfg = load_config(args.config)
     if args.max_epochs:
@@ -260,9 +264,13 @@ def main():
     (out_dir / "ckpt").mkdir(parents=True, exist_ok=True)
     te = data.splits["test"]
 
-    lam, beta = cv_select(cfg, data, device, out_dir)
-    print(f"\nChosen by cross-validation: lambda={lam}, beta={beta}")
-    json.dump({"lambda": lam, "beta": beta, "seeds": args.seeds, "selection": f"{CV_FOLDS}-fold CV on train+val"},
+    if args.lam is not None:
+        lam, beta, how = args.lam, args.beta, "fixed on the command line (no CV)"
+    else:
+        lam, beta = cv_select(cfg, data, device, out_dir)
+        how = f"{CV_FOLDS}-fold CV on train+val"
+    print(f"\nSelection: lambda={lam}, beta={beta} ({how})")
+    json.dump({"lambda": lam, "beta": beta, "seeds": args.seeds, "selection": how},
               open(out_dir / "chosen.json", "w"))
 
     rows, preds = [], {}
