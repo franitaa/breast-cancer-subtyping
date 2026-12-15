@@ -72,3 +72,42 @@ python -m src.train --config configs/default.yaml        # seeds 0, 1, 2 -> resu
 Outputs go to `results/`: `summary_mean_std.csv` (test metrics, mean ± std over seeds), `per_seed_metrics.csv`, report tables (`architecture_*.csv`, `training_parameters_*.csv`) and, per seed and model, `best.pt`, `history.csv` and PNG figures.
 
 On Colab the notebook clones this private repo using a `GITHUB_TOKEN` Colab secret.
+
+## Baselines
+
+```
+python baselines.py        # logistic regression, PCA + logistic regression, MLP -> results/baselines/
+```
+
+Every logistic regression picks its regularization strength by 5-fold cross-validation on train + validation. The supervised VAE and METABRIC scripts below score their baselines by calling the functions in `baselines.py`, so all comparisons use the same models.
+
+## Supervised VAE and METABRIC validation
+
+`SupervisedVAE` (in `src/models.py`) adds a dense classification head on the latent mean and trains everything end to end with `reconstruction + beta*KL/n_genes + lambda*cross-entropy`; nothing is frozen, and `lambda=0` is the plain-VAE ablation.
+
+```
+python -m src.supervised --seeds 0 1 2 3 4     # CV over (lambda, beta), 5 seeds, comparison with baselines -> results/supervised/
+python -m src.external                         # apply the trained models to METABRIC -> results/external/
+```
+
+`src.supervised` chooses lambda and beta by 5-fold CV on train + validation (test untouched) and logs each loss term and its gradient on the encoder. Add `--lam 100 --beta 1` to skip the CV and use fixed values.
+
+METABRIC (Illumina microarray) is an external check and is not downloaded automatically. Download `https://datahub.assets.cbioportal.org/brca_metabric.tar.gz` and extract it under `data/raw/metabric_dl/` so that `data/raw/metabric_dl/brca_metabric/data_mrna_illumina_microarray.txt` exists. 689 of the 5,000 model genes are not measured; they are set to 0 (the TCGA training mean) after normalization. Expression is z-scored per gene within METABRIC (the headline setting; naive TCGA scaling and quantile mapping are also reported, and naive scaling fails).
+
+## Does the model add value beyond PAM50?
+
+```
+python beyond_pam50.py                                   # PAM50 ablation, proliferation score, IHC groups -> results/beyond_pam50/
+python preprocess_tcga.py --exclude-pam50                # inputs without the 39 PAM50 genes in the top 5,000
+python -m src.supervised --config configs/no_pam50.yaml --seeds 0 1 2 3 4 --lam 100 --beta 1 \
+    --results-dir results/supervised_no_pam50
+python -m src.ihc_latent                                 # IHC groups from latents trained without PAM50 genes
+python -m src.prognostic_value                           # METABRIC survival: age + PAM50 vs the same plus latent components
+```
+
+`src.prognostic_value` needs `results/supervised/` and the METABRIC files above. It requires `lifelines` (in `requirements.txt`).
+
+Summary of the current results (see the PR descriptions for the tables and caveats):
+- The supervised signal helps the latent (TCGA test macro-F1 0.82 to 0.885), but the model is not significantly different from logistic regression or PCA, and on METABRIC logistic regression agrees better with PAM50.
+- Against an independent 3-gene classifier, the model is worse than the PAM50 labels.
+- Expression carries survival and receptor information beyond the PAM50 label, but PCA and the plain VAE capture as much of it as the supervised model.
