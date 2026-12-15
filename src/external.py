@@ -27,19 +27,22 @@ import pandas as pd
 import torch
 from scipy.stats import chi2
 from sklearn.decomposition import PCA
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, f1_score
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
 
+import baselines
 from src.data import load_processed, resolve
 from src.models import SupervisedVAE
-from src.train import fit_logreg, get_device, load_config
+from src.train import get_device, load_config
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 CLASSES = ["LumA", "LumB", "Her2", "Basal"]
+# The 50 PAM50 genes (Parker et al. 2009), only used to report how many are missing from METABRIC.
+PAM50_GENES = set("""ACTR3B ANLN BAG1 BCL2 BIRC5 BLVRA CCNB1 CCNE1 CDC20 CDC6 CDH3 CENPF CEP55 CXXC5 EGFR ERBB2
+ESR1 EXO1 FGFR4 FOXA1 FOXC1 GPR160 GRB7 KIF2C KRT14 KRT17 KRT5 MAPT MDM2 MELK MIA MKI67 MLPH MMP11 MYBL2 MYC
+NAT1 NDC80 NUF2 ORC6 PGR PHGDH PTTG1 RRM2 SFRP1 SLC39A6 TMEM45B TYMS UBE2C UBE2T""".split())
+
 THREEGENE_MAP = {"ER+/HER2- Low Prolif": "LumA", "ER+/HER2- High Prolif": "LumB",
                  "HER2+": "Her2", "ER-/HER2-": "Basal"}
 
@@ -146,16 +149,33 @@ def ensemble_predict(models, Z, device, classes):
     return np.array(classes)[probs.mean(0).argmax(1)], per_seed
 
 
-def tcga_baselines(data, cfg):
-    """LR on all genes and PCA32+LR, trained on TCGA only (C picked on validation macro-F1)."""
-    tr, va = data.splits["train"], data.splits["val"]
-    grid = cfg["classifier"]["logreg_C_grid"]
+def tcga_baselines(processed_dir):
+    """Baselines exactly as baselines.py defines them: hyperparameters come from its own
+    run_logistic / run_pca_logistic (picked on TCGA validation macro-F1), then the same
+    models are refit on TCGA train and applied to METABRIC. PCA(32) restricts the dimension grid
+    to the latent size. Returns {name: (predict_fn, params)}."""
+    splits = baselines.load_data(resolve(processed_dir))
+    Xtr, ytr, _ = splits["train"]
     out = {}
-    lr, _ = fit_logreg(tr.X, tr.y, va.X, va.y, grid, 0)
-    out["LR (all genes)"] = lambda Z: np.array(data.classes)[lr.predict(Z)]
-    pca = PCA(n_components=32, random_state=0).fit(tr.X)
-    pl, _ = fit_logreg(pca.transform(tr.X), tr.y, pca.transform(va.X), va.y, grid, 0)
-    out["PCA32 + LR"] = lambda Z: np.array(data.classes)[pl.predict(pca.transform(Z))]
+    _, _, p = baselines.run_logistic(splits)
+    lr = baselines.logistic(p["C"]).fit(Xtr, ytr)
+    out["LR (all genes)"] = (lr.predict, p)
+
+    def pca_model(params):
+        pca = baselines.PCA(n_components=params["n_components"], random_state=0).fit(Xtr)
+        clf = baselines.logistic(params["C"]).fit(pca.transform(Xtr), ytr)
+        return lambda Z: clf.predict(pca.transform(Z))
+
+    _, _, p = baselines.run_pca_logistic(splits)
+    out[f"PCA{p['n_components']} + LR"] = (pca_model(p), p)
+    grid = baselines.PCA_DIM_GRID
+    baselines.PCA_DIM_GRID = [32]
+    try:
+        _, _, p32 = baselines.run_pca_logistic(splits)
+    finally:
+        baselines.PCA_DIM_GRID = grid
+    if p32["n_components"] != p["n_components"]:
+        out["PCA32 + LR"] = (pca_model(p32), p32)
     return out
 
 
@@ -193,8 +213,37 @@ def main():
     print(f"Loaded {len(models)} supervised VAEs; classes {classes}")
 
     X, clin, n_present = load_metabric(args.metabric_dir, list(genes))
-    baselines = tcga_baselines(data, cfg)
+    base_models = tcga_baselines(cfg["data"]["processed_dir"])
+    pca_name = next(k for k in base_models if k.startswith("PCA"))   # the dimension baselines.py selects
     ref_z = data.splits["train"].X
+
+    # ---- missing genes: what happens to the model genes METABRIC does not measure
+    assert list(X.columns) == list(genes), "METABRIC columns are not in the trained model's gene order"
+    assert X.shape[1] == models[0].n_genes == data.n_genes, "METABRIC input width differs from the model's"
+    missing = X.columns[X.isna().all()]
+    pam_missing = sorted(set(missing) & PAM50_GENES)
+    ranks = pd.read_csv(resolve("artifacts/selected_genes_top5000.csv")).set_index("gene")["variance_rank"]
+    pd.DataFrame({"gene": missing, "tcga_variance_rank": ranks.reindex(missing).to_numpy(),
+                  "is_pam50": [g in PAM50_GENES for g in missing]}).to_csv(out / "missing_genes.csv", index=False)
+    print(f"\n{len(missing)} of {len(genes)} model genes are not measured in METABRIC "
+          f"({len(pam_missing)} PAM50: {', '.join(pam_missing) or 'none'}). "
+          "After normalization they are set to 0 (= the TCGA training mean) for every sample, "
+          "so they carry no information; input order and width are asserted above.")
+    # Sensitivity: the same zeroing applied to the TCGA test set, which has no platform shift.
+    miss_idx = [list(genes).index(g) for g in missing]
+    X_te = data.splits["test"].X.copy()
+    X_te_zero = X_te.copy(); X_te_zero[:, miss_idx] = 0.0
+    te_labels = np.array(data.classes)[data.splits["test"].y]
+    sens = []
+    for label, Xt in (("all genes present", X_te), ("missing genes zeroed", X_te_zero)):
+        pred, _ = ensemble_predict(models, Xt, device, classes)
+        row = {"TCGA test input": label, "Supervised VAE (ensemble)": macro_f1(te_labels, pred)}
+        for k, (f, _) in base_models.items():
+            row[k] = macro_f1(te_labels, f(Xt))
+        sens.append(row)
+    sens = pd.DataFrame(sens)
+    sens.to_csv(out / "missing_gene_sensitivity_tcga_test.csv", index=False)
+    print("TCGA test macro-F1 with and without the METABRIC-missing genes zeroed\n" + sens.round(3).to_string(index=False))
 
     pam, tg = clin["pam50"].to_numpy(), clin["threegene"]
     has3 = tg.notna().to_numpy()
@@ -203,7 +252,7 @@ def main():
         Z = normalize(X, how, scaler, ref_z)
         ens, per_seed = ensemble_predict(models, Z, device, classes)
         methods = {"Supervised VAE (ensemble)": ens}
-        methods.update({k: f(Z) for k, f in baselines.items()})
+        methods.update({k: f(Z) for k, (f, _) in base_models.items()})
         for name, p in methods.items():
             preds_store[(how, name)] = p
             row = {"normalization": how, "method": name,
@@ -242,7 +291,7 @@ def main():
     surv = []
     for name, lab in [("METABRIC PAM50", pam), ("Supervised VAE", p_model),
                       ("LR (all genes)", preds_store[(how, "LR (all genes)")]),
-                      ("PCA32 + LR", preds_store[(how, "PCA32 + LR")])]:
+                      ("PCA + LR (baselines.py)", preds_store[(how, pca_name)])]:
         s, df, p = logrank(t, e, lab)
         surv.append({"labeling": name, "logrank_chi2": s, "df": df, "p": p})
     lum = np.isin(pam, ["LumA", "LumB"]) & np.isin(p_model, ["LumA", "LumB"])

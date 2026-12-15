@@ -1,16 +1,21 @@
 """Joint (nothing frozen) supervised VAE for PAM50 subtyping, compared against PCA baselines.
 
-For every (lambda, beta) in the grid and every seed:
-  1. train SupervisedVAE end to end (reconstruction + beta*KL + lambda*cross-entropy);
-     early stopping on the validation joint loss once the KL warm-up is over;
-  2. score the dense classification head, and a logistic regression on the latent
-     means (the same protocol as the earlier frozen-latent experiments), on val and test.
-The (lambda, beta) pair is chosen by mean *validation* macro-F1 of the head, never by test.
-lambda = 0 is the ablation: the same network with no label signal (a plain VAE).
+Stage 1, model selection (test split never touched): 5-fold stratified cross-validation on
+train + validation pooled (697 samples; validation alone has 123 and could not separate the
+settings). For each (lambda, beta) in the grid, SupervisedVAE is trained end to end
+(reconstruction + beta*KL + lambda*cross-entropy, early stopping on the held-out fold's joint
+loss once the KL warm-up is over) and the dense head is scored on the held-out fold. The
+loss terms and their gradients on the encoder are logged for every run.
+Stage 2, final model: the chosen (lambda, beta), and lambda = 0 with the same beta (the same
+network with no label signal, i.e. a plain VAE), are trained on the original train split with
+the original validation split for early stopping, for every seed, and scored once on test.
 
-PCA + logistic regression and logistic regression on all genes are scored on the same
-splits (deterministic, so no seed spread), and a paired bootstrap over test samples gives
-a 95% interval for the macro-F1 difference between the chosen model and PCA.
+PCA + logistic regression and logistic regression on all genes are scored with the *same
+functions as baselines.py* (run_logistic / run_pca_logistic; no re-implementation), plus a
+PCA(32) row at the latent size. Learned latents are also scored with baselines.evaluate_latent
+(the protocol used for PCA), next to the dense head. A paired bootstrap over test samples gives
+a 95% interval for the macro-F1 difference between the chosen head and each baseline.
+The share of each loss term (and of its gradient on the encoder) is saved to loss_contributions.csv.
 
     python -m src.supervised --seeds 0 1 2 3 4
 """
@@ -24,18 +29,18 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-from sklearn.decomposition import PCA
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score
-from sklearn.preprocessing import StandardScaler
 
-from src.data import load_processed, resolve
+import baselines
+from sklearn.model_selection import StratifiedKFold
+from src.data import ExpressionData, Split, load_processed, resolve
 from src.models import SupervisedVAE
 from src.train import (beta_at, class_weights, fit_logreg, get_device, load_config,
                        make_loader, set_seed)
 
-LAMBDAS = [0.0, 0.1, 1.0, 10.0]
+LAMBDAS = [0.1, 1.0, 10.0, 100.0]   # lambda = 0 is run separately as the ablation
 BETAS = [0.1, 1.0]
+CV_FOLDS = 5
 
 
 def macro_f1(y, pred, n_classes):
@@ -101,50 +106,91 @@ def forward_all(model, X, device):
     return model.encoder(xt)[0].cpu().numpy(), model.predict_logits(xt).cpu().numpy()
 
 
-def evaluate_model(model, data, device, cfg, seed, lam):
+def loss_contributions(model, data, device, lam, beta):
+    """Size of each loss term, and of its gradient on the encoder, on the training set (eval mode).
+
+    The terms are those of SupervisedVAE.loss: recon (mean squared error), beta*KL/n_genes and
+    lambda*CE. Gradient norms are taken over the encoder parameters, the part of the network all
+    three terms share, so grad_ce_over_recon says how strongly the label pulls the latent space
+    compared with reconstruction.
+    """
+    tr = data.splits["train"]
+    x = torch.as_tensor(tr.X).to(device)
+    y = torch.as_tensor(tr.y.astype(np.int64)).to(device)
+    weight = torch.tensor(class_weights(tr.y, len(data.classes)), dtype=torch.float32, device=device)
+    model.eval()
+    out = model(x)
+    mu, logvar = out["mu"], out["logvar"]
+    terms = {
+        "recon": ((out["recon"] - x) ** 2).mean(),
+        "kl": beta * (-0.5 * (1 + logvar - mu ** 2 - logvar.exp()).sum(dim=1)).mean() / model.n_genes,
+        "ce": lam * torch.nn.functional.cross_entropy(out["logits"], y, weight=weight),
+    }
+    params = [p for p in model.encoder.parameters() if p.requires_grad]
+    row = {f"term_{k}": float(v) for k, v in terms.items()}
+    total = sum(float(v) for v in terms.values())
+    for k, v in terms.items():
+        row[f"share_{k}"] = float(v) / total
+        if lam == 0 and k == "ce":
+            row["gradnorm_ce"] = 0.0
+            continue
+        grads = torch.autograd.grad(v, params, retain_graph=True, allow_unused=True)
+        row[f"gradnorm_{k}"] = float(torch.sqrt(sum((g ** 2).sum() for g in grads if g is not None)))
+    row["grad_ce_over_recon"] = row["gradnorm_ce"] / row["gradnorm_recon"]
+    return row
+
+
+def evaluate_model(model, data, device, cfg, seed, lam, beta):
     n = len(data.classes)
+    names = np.array(data.classes)
     Z, pred = {}, {}
     for name, s in data.splits.items():
         Z[name], logits = forward_all(model, s.X, device)
         pred[name] = logits.argmax(1)
     tr, va, te = (data.splits[k] for k in ("train", "val", "test"))
+    # same protocol as the earlier AE/VAE experiments (standardized latent, config C grid)
     logreg, _ = fit_logreg(Z["train"], tr.y, Z["val"], va.y, cfg["classifier"]["logreg_C_grid"], seed)
     lr_pred = {k: logreg.predict(Z[k]) for k in ("val", "test")}
+    # same protocol as PCA + LR in baselines.py (raw latent, baselines.LR_C_GRID)
+    base = baselines.evaluate_latent("latent", Z["train"], names[tr.y], Z["val"], names[va.y],
+                                     Z["test"], names[te.y])
     row = {
         "val_f1_head": macro_f1(va.y, pred["val"], n) if lam > 0 else np.nan,
         "test_f1_head": macro_f1(te.y, pred["test"], n) if lam > 0 else np.nan,
         "val_f1_logreg": macro_f1(va.y, lr_pred["val"], n),
         "test_f1_logreg": macro_f1(te.y, lr_pred["test"], n),
+        "val_f1_latent_baseline_protocol": base["val_macro_f1"],
+        "test_f1_latent_baseline_protocol": base["test_macro_f1"],
         "test_recon_mse": float(((model(torch.as_tensor(te.X).to(device))["recon"].detach().cpu().numpy()
                                   - te.X) ** 2).mean()),
+        **loss_contributions(model, data, device, lam, beta),
     }
     return row, {"head": pred["test"], "logreg": lr_pred["test"]}
 
 
-def pca_baselines(data, cfg, n_classes):
-    """PCA(k) + logistic regression for several k (k and C picked on val), and LR on all genes."""
-    tr, va, te = (data.splits[k] for k in ("train", "val", "test"))
-    grid, out = cfg["classifier"]["logreg_C_grid"], {}
+def baseline_predictions(processed_dir, classes):
+    """Baselines scored by the functions in baselines.py itself, so the protocol cannot drift.
 
-    def lr(C):
-        return LogisticRegression(C=C, max_iter=5000, class_weight="balanced")
+    Returns {name: {"val_f1", "pred" (test, as class indices), "params"}}.
+    PCA(32) reuses run_pca_logistic with the dimension grid restricted to 32 (the latent size).
+    """
+    splits = baselines.load_data(resolve(processed_dir))
+    idx = {c: i for i, c in enumerate(classes)}
+    yva = splits["validation"][1]
 
-    def best_of(Ztr, Zva, Zte):
-        scored = []
-        for C in grid:
-            m = lr(C).fit(Ztr, tr.y)
-            scored.append((macro_f1(va.y, m.predict(Zva), n_classes), C, m))
-        f1, C, m = max(scored, key=lambda r: r[0])
-        return f1, C, m.predict(Zte)
+    def pack(fn):
+        pv, pt, params = fn(splits)
+        return {"val_f1": baselines.scores(yva, pv)["macro_f1"],
+                "pred": np.array([idx[v] for v in pt]), "params": params}
 
-    for k in (32, 64):
-        pca = PCA(n_components=k, random_state=0).fit(tr.X)
-        sc = StandardScaler().fit(pca.transform(tr.X))
-        f = lambda X: sc.transform(pca.transform(X))
-        val_f1, C, pred = best_of(f(tr.X), f(va.X), f(te.X))
-        out[f"PCA{k} + LR"] = {"val_f1": val_f1, "C": C, "pred": pred}
-    val_f1, C, pred = best_of(tr.X, va.X, te.X)
-    out["LR (all genes)"] = {"val_f1": val_f1, "C": C, "pred": pred}
+    out = {"LR (all genes)": pack(baselines.run_logistic),
+           "PCA (best dim) + LR": pack(baselines.run_pca_logistic)}
+    grid = baselines.PCA_DIM_GRID
+    baselines.PCA_DIM_GRID = [32]
+    try:
+        out["PCA32 + LR"] = pack(baselines.run_pca_logistic)
+    finally:
+        baselines.PCA_DIM_GRID = grid
     return out
 
 
@@ -157,6 +203,43 @@ def paired_bootstrap(y, preds_a, pred_b, n_classes, n_boot=2000, seed=0):
         a = np.mean([macro_f1(y[idx], p[idx], n_classes) for p in preds_a])
         diffs.append(a - macro_f1(y[idx], pred_b[idx], n_classes))
     return np.percentile(diffs, [2.5, 97.5])
+
+
+def cv_select(cfg, data, device, out_dir, seed=0):
+    """Stage 1: choose (lambda, beta) by cross-validation on train + validation."""
+    tr, va = data.splits["train"], data.splits["val"]
+    X, y = np.concatenate([tr.X, va.X]), np.concatenate([tr.y, va.y])
+    ids = list(tr.sample_ids) + list(va.sample_ids)
+    folds = list(StratifiedKFold(CV_FOLDS, shuffle=True, random_state=seed).split(X, y))
+    n = len(data.classes)
+    rows = []
+    for lam, beta in itertools.product(LAMBDAS, BETAS):
+        for k, (i_tr, i_va) in enumerate(folds):
+            fold = ExpressionData(
+                splits={"train": Split(X[i_tr], y[i_tr], [ids[j] for j in i_tr]),
+                        "val": Split(X[i_va], y[i_va], [ids[j] for j in i_va])},
+                genes=data.genes, classes=data.classes)
+            model, best_epoch = train_one(cfg, fold, device, seed, lam, beta)
+            _, logits = forward_all(model, fold.splits["val"].X, device)
+            f1 = macro_f1(y[i_va], logits.argmax(1), n)
+            rows.append({"lambda": lam, "beta": beta, "fold": k, "best_epoch": best_epoch,
+                         "cv_f1_head": f1, **loss_contributions(model, fold, device, lam, beta)})
+            print(f"CV lam={lam:<5} beta={beta:<4} fold={k} epoch={best_epoch:<3} f1={f1:.3f} "
+                  f"ce_share={rows[-1]['share_ce']:.3f} grad_ce/recon={rows[-1]['grad_ce_over_recon']:.2f}",
+                  flush=True)
+    per_fold = pd.DataFrame(rows)
+    per_fold.to_csv(out_dir / "cv_per_fold.csv", index=False)
+    summary = per_fold.groupby(["lambda", "beta"]).agg(
+        cv_f1_mean=("cv_f1_head", "mean"), cv_f1_std=("cv_f1_head", "std"),
+        best_epoch=("best_epoch", "mean"), share_recon=("share_recon", "mean"), share_kl=("share_kl", "mean"),
+        share_ce=("share_ce", "mean"), gradnorm_recon=("gradnorm_recon", "mean"),
+        gradnorm_kl=("gradnorm_kl", "mean"), gradnorm_ce=("gradnorm_ce", "mean"),
+        grad_ce_over_recon=("grad_ce_over_recon", "mean")).reset_index()
+    summary.to_csv(out_dir / "cv_summary_and_loss_contributions.csv", index=False)
+    print(f"\n{CV_FOLDS}-fold CV on train+validation (test untouched); shares are of the training loss\n"
+          + summary.round(4).to_string(index=False))
+    best = summary.loc[summary["cv_f1_mean"].idxmax()]
+    return float(best["lambda"]), float(best["beta"])
 
 
 def main():
@@ -177,62 +260,55 @@ def main():
     (out_dir / "ckpt").mkdir(parents=True, exist_ok=True)
     te = data.splits["test"]
 
+    lam, beta = cv_select(cfg, data, device, out_dir)
+    print(f"\nChosen by cross-validation: lambda={lam}, beta={beta}")
+    json.dump({"lambda": lam, "beta": beta, "seeds": args.seeds, "selection": f"{CV_FOLDS}-fold CV on train+val"},
+              open(out_dir / "chosen.json", "w"))
+
     rows, preds = [], {}
-    for lam, beta in itertools.product(LAMBDAS, BETAS):
+    for name, l in [("supervised", lam), ("ablation_lambda0", 0.0)]:
         for seed in args.seeds:
-            model, best_epoch = train_one(cfg, data, device, seed, lam, beta)
-            row, p = evaluate_model(model, data, device, cfg, seed, lam)
-            rows.append({"lambda": lam, "beta": beta, "seed": seed, "best_epoch": best_epoch, **row})
-            preds[(lam, beta, seed)] = p
-            torch.save({"state_dict": model.state_dict(), "genes": data.genes, "classes": data.classes,
-                        "config": cfg, "lambda": lam, "beta": beta, "seed": seed},
-                       out_dir / "ckpt" / f"lam{lam}_beta{beta}_seed{seed}.pt")
-            print(f"lam={lam:<5} beta={beta:<4} seed={seed} epoch={best_epoch:<3} "
-                  f"val_head={row['val_f1_head']:.3f} test_head={row['test_f1_head']:.3f} "
-                  f"test_logreg={row['test_f1_logreg']:.3f}", flush=True)
-
+            model, best_epoch = train_one(cfg, data, device, seed, l, beta)
+            row, p = evaluate_model(model, data, device, cfg, seed, l, beta)
+            rows.append({"run": name, "lambda": l, "beta": beta, "seed": seed, "best_epoch": best_epoch, **row})
+            preds[(name, seed)] = p
+            if name == "supervised":
+                torch.save({"state_dict": model.state_dict(), "genes": data.genes, "classes": data.classes,
+                            "config": cfg, "lambda": l, "beta": beta, "seed": seed},
+                           out_dir / "ckpt" / f"lam{l}_beta{beta}_seed{seed}.pt")
+            print(f"{name:<17} seed={seed} epoch={best_epoch:<3} val_head={row['val_f1_head']:.3f} "
+                  f"test_head={row['test_f1_head']:.3f} test_latent_baseline_protocol="
+                  f"{row['test_f1_latent_baseline_protocol']:.3f}", flush=True)
     per_seed = pd.DataFrame(rows)
-    per_seed.to_csv(out_dir / "per_seed_grid.csv", index=False)
-    grid = per_seed.groupby(["lambda", "beta"]).agg(
-        val_f1_head=("val_f1_head", "mean"), test_f1_head=("test_f1_head", "mean"),
-        test_f1_head_std=("test_f1_head", "std"), val_f1_logreg=("val_f1_logreg", "mean"),
-        test_f1_logreg=("test_f1_logreg", "mean"), test_f1_logreg_std=("test_f1_logreg", "std"),
-        test_recon_mse=("test_recon_mse", "mean")).reset_index()
-    grid.to_csv(out_dir / "grid_summary.csv", index=False)
-    print("\nGrid (mean over seeds; selection uses val columns only)\n" + grid.round(3).to_string(index=False))
-
-    # choose by validation macro-F1 of the head (lambda > 0 only)
-    sup = grid[grid["lambda"] > 0]
-    chosen = sup.loc[sup["val_f1_head"].idxmax()]
-    lam, beta = float(chosen["lambda"]), float(chosen["beta"])
-    print(f"\nChosen on validation: lambda={lam}, beta={beta}")
-    json.dump({"lambda": lam, "beta": beta, "seeds": args.seeds}, open(out_dir / "chosen.json", "w"))
-
-    # keep only the chosen checkpoints
+    per_seed.to_csv(out_dir / "final_per_seed.csv", index=False)
+    # remove checkpoints from an earlier selection
     for f in (out_dir / "ckpt").glob("*.pt"):
         if not f.name.startswith(f"lam{lam}_beta{beta}_"):
             f.unlink()
 
-    base = pca_baselines(data, cfg, n)
-    chosen_preds = [preds[(lam, beta, s)]["head"] for s in args.seeds]
+    base = baseline_predictions(cfg["data"]["processed_dir"], data.classes)
+    json.dump({k: v["params"] for k, v in base.items()}, open(out_dir / "baseline_params.json", "w"), indent=2)
+    sup = per_seed[per_seed["run"] == "supervised"]
+    abl = per_seed[per_seed["run"] == "ablation_lambda0"]
+    head_preds = [preds[("supervised", s)]["head"] for s in args.seeds]
+    head_f1 = [macro_f1(te.y, p, n) for p in head_preds]
+
     lines = []
     for name, b in base.items():
         f1 = macro_f1(te.y, b["pred"], n)
-        lo, hi = paired_bootstrap(te.y, chosen_preds, b["pred"], n)
-        lines.append({"baseline": name, "val_f1": b["val_f1"], "test_f1": f1,
-                      "supervised_minus_baseline": np.mean([macro_f1(te.y, p, n) for p in chosen_preds]) - f1,
-                      "ci95_low": lo, "ci95_high": hi})
+        lo, hi = paired_bootstrap(te.y, head_preds, b["pred"], n)
+        lines.append({"baseline": name, "params": json.dumps(b["params"]), "val_f1": b["val_f1"], "test_f1": f1,
+                      "head_minus_baseline": np.mean(head_f1) - f1, "ci95_low": lo, "ci95_high": hi})
     table = pd.DataFrame(lines)
     table.to_csv(out_dir / "vs_baselines.csv", index=False)
 
-    vae0 = per_seed[(per_seed["lambda"] == 0) & (per_seed["beta"] == beta)]
-    print("\nTest macro-F1 (mean ± std over seeds)")
-    print(f"  SupervisedVAE head   (lambda={lam}, beta={beta}): "
-          f"{per_seed[(per_seed['lambda']==lam)&(per_seed['beta']==beta)]['test_f1_head'].mean():.3f} ± "
-          f"{per_seed[(per_seed['lambda']==lam)&(per_seed['beta']==beta)]['test_f1_head'].std():.3f}")
-    print(f"  Plain VAE + logreg   (lambda=0, beta={beta}):        "
-          f"{vae0['test_f1_logreg'].mean():.3f} ± {vae0['test_f1_logreg'].std():.3f}")
-    print("\nSupervised head vs baselines (paired bootstrap over test samples)\n" + table.round(3).to_string(index=False))
+    ms = lambda d, c: f"{d[c].mean():.3f} ± {d[c].std():.3f}"
+    print(f"\nTest macro-F1 over seeds {args.seeds} (lambda={lam}, beta={beta})")
+    print(f"  Supervised VAE, dense head                         {ms(sup, 'test_f1_head')}")
+    print(f"  Supervised VAE latent + LR (baselines.py protocol) {ms(sup, 'test_f1_latent_baseline_protocol')}")
+    print(f"  Plain VAE (lambda=0) latent + LR (baselines.py)    {ms(abl, 'test_f1_latent_baseline_protocol')}")
+    print("\nHead vs baselines scored by baselines.py (paired bootstrap over test samples)\n"
+          + table.round(3).to_string(index=False))
 
 
 if __name__ == "__main__":
