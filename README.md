@@ -13,7 +13,9 @@ python preprocess_tcga.py
 
 The script downloads raw data automatically when needed. The default keeps the original 5,000 genes selected by training-set variance and writes to `data/processed/` and `artifacts/`.
 
-The proliferation mode replaces the four lowest-ranked genes outside the specified proliferation set with four added proliferation genes. This keeps 5,000 features while retaining as much of the original variance-ranked selection as possible. The added genes are part of the expression signature used to define PAM50 labels, so this is an ablation experiment:
+The proliferation mode uses the 11-gene signature reported by Nielsen et al. (2010), supplementary Table M1: BIRC5, CCNB1, CDC20, CEP55, MKI67, NDC80, NUF2, PTTG1, RRM2, TYMS, and UBE2C. CDCA1 is recognized as an alias for NUF2.
+
+To keep 5,000 features while retaining as much of the original variance-ranked selection as possible, this mode adds four signature genes and replaces the four lowest-ranked genes outside the protected signature. These removed genes are selected by variance rank; they are not necessarily biologically unimportant. MELK is not part of the signature and is not explicitly removed; it remains in the current TCGA-BRCA selection. The added genes are part of the expression signature used to define PAM50 labels, so this is an ablation experiment:
 
 ```sh
 python preprocess_tcga.py --proliferation

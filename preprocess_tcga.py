@@ -27,6 +27,72 @@ PAM50_SYMBOL_ALIASES = {
 }
 PAM50_EXCLUSION_SYMBOLS = PAM50_GENES | set(PAM50_SYMBOL_ALIASES.values())
 
+# Nielsen et al. (2010), supplementary Table M1.
+PROLIFERATION_SIGNATURE = {
+    "BIRC5", "CCNB1", "CDC20", "CEP55", "MKI67", "NDC80",
+    "NUF2", "PTTG1", "RRM2", "TYMS", "UBE2C",
+}
+PROLIFERATION_GENE_ALIASES = {"CDCA1": "NUF2"}
+
+
+def canonical_proliferation_gene(gene):
+    return PROLIFERATION_GENE_ALIASES.get(gene, gene)
+
+
+def select_proliferation_genes(ranked_genes, gene_count):
+    original_genes = ranked_genes.head(gene_count).index
+    selected_signature = {
+        canonical_proliferation_gene(gene) for gene in original_genes
+    }
+    genes_added = [
+        gene for gene in ("CCNB1", "CEP55", "PTTG1", "TYMS")
+        if canonical_proliferation_gene(gene) not in selected_signature
+    ]
+    genes_removed = [
+        gene for gene in reversed(original_genes)
+        if canonical_proliferation_gene(gene) not in PROLIFERATION_SIGNATURE
+    ][:len(genes_added)]
+    selected_genes = pd.Index([
+        gene for gene in original_genes if gene not in genes_removed
+    ] + genes_added)
+
+    if len(selected_genes) != gene_count:
+        raise ValueError(
+            f"Final gene count is {len(selected_genes)}, expected {gene_count}"
+        )
+    if selected_genes.nunique() != gene_count:
+        raise ValueError("Final gene list contains duplicate genes.")
+
+    selected_signature = [
+        canonical_proliferation_gene(gene)
+        for gene in selected_genes
+        if canonical_proliferation_gene(gene) in PROLIFERATION_SIGNATURE
+    ]
+    missing_signature = PROLIFERATION_SIGNATURE - set(selected_signature)
+    if missing_signature:
+        raise ValueError(
+            "Missing proliferation genes: " + ", ".join(sorted(missing_signature))
+        )
+    if len(selected_signature) != len(PROLIFERATION_SIGNATURE):
+        raise ValueError(
+            "Proliferation signature genes are duplicated after alias resolution."
+        )
+
+    for gene in genes_added:
+        if gene not in ranked_genes.index:
+            raise ValueError(f"Added gene not found in TCGA expression data: {gene}")
+
+    variance_rank = pd.Series(
+        range(1, len(ranked_genes) + 1),
+        index=ranked_genes.index,
+    )
+    return (
+        selected_genes,
+        genes_added,
+        genes_removed,
+        variance_rank.loc[selected_genes].values,
+    )
+
 
 def main():
     parser = argparse.ArgumentParser(description="Preprocess TCGA-BRCA data.")
@@ -341,52 +407,15 @@ def main():
     excluded_pam50_genes = []
 
     if args.proliferation:
-        original_selected_genes = ranked_genes.head(N_GENES).index
-        already_selected_proliferation_genes = {
-            "BIRC5", "CDC20", "MELK", "MKI67", "NDC80", "RRM2", "UBE2C"
-        }
-        genes_added = ["CCNB1", "CEP55", "PTTG1", "TYMS"]
-
-        genes_removed = [
-            gene for gene in reversed(original_selected_genes)
-            if gene not in already_selected_proliferation_genes
-        ][:4]
-
-        selected_genes = pd.Index([
-            gene for gene in original_selected_genes
-            if gene not in genes_removed
-        ] + genes_added)
-
-        if len(selected_genes) != N_GENES:
-            raise ValueError(
-                f"Final gene count is {len(selected_genes)}, expected {N_GENES}"
-            )
-        if selected_genes.nunique() != N_GENES:
-            raise ValueError("Final gene list contains duplicate genes.")
-
-        proliferation_genes = (
-            already_selected_proliferation_genes | set(genes_added)
-        )
-        missing_proliferation_genes = proliferation_genes - set(selected_genes)
-        if missing_proliferation_genes:
-            raise ValueError(
-                "Missing proliferation genes: "
-                + ", ".join(sorted(missing_proliferation_genes))
-            )
-
-        for gene in genes_added:
-            if gene not in ranked_genes.index:
-                raise ValueError(
-                    f"Added gene not found in TCGA expression data: {gene}"
-                )
+        (
+            selected_genes,
+            genes_added,
+            genes_removed,
+            variance_ranks,
+        ) = select_proliferation_genes(ranked_genes, N_GENES)
 
         print("Genes added:", genes_added)
         print("Genes removed:", genes_removed)
-        original_variance_rank = pd.Series(
-            range(1, len(ranked_genes) + 1),
-            index=ranked_genes.index
-        )
-        variance_ranks = original_variance_rank.loc[selected_genes].values
     elif args.exclude_pam50:
         original_selected_genes = ranked_genes.head(N_GENES).index
         is_pam50 = original_selected_genes.isin(PAM50_EXCLUSION_SYMBOLS)
@@ -563,8 +592,8 @@ def main():
         "selected_gene_count": int(len(selected_genes)),
         "gene_selection": (
             "Top 5000 genes by training-set variance, with four added "
-            "proliferation genes and four lowest-ranked non-proliferation "
-            "genes removed"
+            "proliferation genes and four lowest-ranked genes outside the "
+            "protected proliferation signature removed"
             if args.proliferation
             else (
                 "Top 5000 genes by training-set variance, then remove "
