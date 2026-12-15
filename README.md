@@ -35,6 +35,20 @@ All modes use the same patient splits and fit scaling on training data only. For
 
 `check_gene_artifacts.py` flags mitochondrial, ribosomal, and histone genes for review; those categories alone do not establish that the genes are technical artifacts.
 
+## Pan-cancer unsupervised pretraining
+
+Run the pretraining data preparation after the pan-cancer expression and phenotype files are available in `data/raw/pancancer/`:
+
+```sh
+python preprocess_pancancer.py
+```
+
+The script uses the UCSC Xena TCGA Pan-Cancer Atlas batch-adjusted IlluminaHiSeq matrix, `EB++AdjustPANCAN_IlluminaHiSeq_RNASeqV2.geneExp.xena`. Xena documents the values as batch-effects-normalized mRNA with units `log2(norm_value+1)` and column normalization enabled. The script does not apply another log transform; it selects the original 5,000 BRCA features (resolving five numeric Entrez IDs while retaining the original feature names/order), excludes all BRCA patients, imputes missing values with per-gene means over the eligible pretraining cohort, and fits a separate `StandardScaler` on those samples.
+
+The matrix is saved to `data/processed_pancancer/X_pretrain_scaled.parquet`, with aligned phenotype rows in `sample_metadata.csv`. Gene mappings, scaling parameters, the fitted scaler, and the preprocessing record are saved under `artifacts_pancancer/`; this scaler is separate from the BRCA scaler.
+
+The batch-adjusted Pan-Cancer Atlas matrix is not numerically interchangeable with the original TCGA-BRCA HiSeqV2 input. Its batch correction and normalization may affect cross-cohort distributions and biological variation. Mean imputation retains the required samples and features, but can shrink variation for genes with missing values. The resulting standardized features are intended for unsupervised pretraining; use the recorded source, imputation details, and scaler when interpreting or applying these inputs.
+
 ## Models (AE / VAE)
 
 ```
