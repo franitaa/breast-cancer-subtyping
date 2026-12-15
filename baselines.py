@@ -13,7 +13,7 @@ everything to results/baselines/:
     embedding_umap.png         2-D view of the expression data colored by subtype
                                (falls back to PCA if umap-learn is not installed)
 
-Models (hyperparameters picked on the validation set by macro-F1, scored once on test):
+Models (hyperparameters picked by macro-F1, final models trained on train, scored once on test):
     1. Logistic regression on all 5,000 genes
     2. PCA + logistic regression (same pipeline as an AE/VAE latent, but linear)
     3. Supervised MLP on all genes (mean +/- sample std over 3 seeds; alpha picked on
@@ -22,9 +22,14 @@ Models (hyperparameters picked on the validation set by macro-F1, scored once on
 Logistic regression and PCA + logistic regression are deterministic: one run each, no std.
 The MLP uses early stopping (15% of the training set held out per fit, patience 15).
 
-All logistic regressions (here, in evaluate_latent and in beyond_pam50.py) pick C with
-select_C(): LR_C_GRID, extended downward by factors of 10 while the smallest C tried is
-strictly the best (down to 1e-8). A warning is printed if the chosen C is still at an edge.
+Choosing C: all logistic regressions (here, in evaluate_latent and in beyond_pam50.py) pick
+C by stratified 5-fold cross-validation on train + validation pooled (697 tumors), not on
+the 123-tumor validation set alone, whose macro-F1 differences between C values were
+smaller than one tumor. The final model is then trained on the training set only, as
+before, and the test set is used once. select_C() starts from LR_C_GRID and extends it by
+factors of 10 while an edge value is strictly the best (between 1e-8 and 1e4); a warning is
+printed if the chosen C is still at an edge. For PCA + logistic regression, PCA is refit
+inside each fold. The MLP keeps alpha selection on the validation set (3 seeds averaged).
 
 The VAE can be scored with exactly the same protocol:
     from baselines import evaluate_latent
@@ -40,6 +45,7 @@ import numpy as np
 import pandas as pd
 from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold
 from sklearn.metrics import (
     accuracy_score,
     balanced_accuracy_score,
@@ -58,6 +64,7 @@ LR_C_GRID = [1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0]
 PCA_DIM_GRID = [8, 16, 32, 64, 128]
 MLP_ALPHA_GRID = [1e-4, 1e-3, 1e-2, 1e-1]
 MLP_SEEDS = [0, 1, 2]
+CV_FOLDS = 5
 
 
 # ---------------------------------------------------------------- data
@@ -137,20 +144,46 @@ def check_grid_edge(name, C, grid=None):
               f"{[float(f'{c:g}') for c in sorted(grid)]}")
 
 
-def select_C(val_score, name="", floor=1e-8, warn=True):
-    """Pick C by validation score. Starts from LR_C_GRID and, while the smallest C tried is
-    strictly better than the next one, keeps adding C/10 (down to `floor`).
-    val_score(C) must return the validation macro-F1. Returns (best_C, {C: score})."""
-    val = {C: val_score(C) for C in LR_C_GRID}
+def select_C(score, name="", floor=1e-8, ceiling=1e4, warn=True):
+    """Pick C maximizing score(C) (the mean cross-validated macro-F1). Starts from LR_C_GRID
+    and, while an edge value is strictly the best, adds C/10 or C*10 (within floor..ceiling).
+    Returns (best_C, {C: score})."""
+    val = {C: score(C) for C in LR_C_GRID}
     while True:
         Cs = sorted(val)
-        best = max(Cs, key=lambda c: (val[c], -c))  # ties: smallest C, as before
+        best = max(Cs, key=lambda c: (val[c], -c))  # ties: smallest C
         if best == Cs[0] and val[Cs[0]] > val[Cs[1]] and Cs[0] / 10 >= floor:
-            val[Cs[0] / 10] = val_score(Cs[0] / 10)
-            continue
-        if warn:
-            check_grid_edge(name, best, list(val))
-        return best, val
+            val[Cs[0] / 10] = score(Cs[0] / 10)
+        elif best == Cs[-1] and val[Cs[-1]] > val[Cs[-2]] and Cs[-1] * 10 <= ceiling:
+            val[Cs[-1] * 10] = score(Cs[-1] * 10)
+        else:
+            break
+    if warn:
+        check_grid_edge(name, best, list(val))
+    return best, val
+
+
+def cv_folds(y, seed=0):
+    """Stratified CV folds (train_idx, test_idx) over the pooled train + validation labels."""
+    skf = StratifiedKFold(n_splits=CV_FOLDS, shuffle=True, random_state=seed)
+    return list(skf.split(np.zeros(len(y)), y))
+
+
+def cv_logistic_score(X, y, labels=None, folds=None, transform=None):
+    """Return C -> mean macro-F1 of class-weighted logistic regression over the CV folds.
+    X, y are train + validation pooled. transform(X_fit, X_eval), if given, is refit in
+    each fold (e.g. PCA) and returns the transformed (X_fit, X_eval)."""
+    labels = SUBTYPES if labels is None else labels
+    folds = cv_folds(y) if folds is None else folds
+    cache = []
+    for tr, te in folds:
+        Xa, Xb = (X[tr], X[te]) if transform is None else transform(X[tr], X[te])
+        cache.append((Xa, y[tr], Xb, y[te]))
+
+    def score(C):
+        return float(np.mean([f1_score(yb, logistic(C).fit(Xa, ya).predict(Xb), labels=labels,
+                                       average="macro") for Xa, ya, Xb, yb in cache]))
+    return score
 
 
 class _DecodedMLP:
@@ -182,29 +215,31 @@ def fit_mlp(alpha, seed, X, y):
 
 def run_logistic(splits):
     (Xtr, ytr, _), (Xva, yva, _), (Xte, yte, _) = splits["train"], splits["validation"], splits["test"]
-    best_C, _ = select_C(lambda C: scores(yva, logistic(C).fit(Xtr, ytr).predict(Xva))["macro_f1"],
-                         "Logistic regression")
+    X, y = np.vstack([Xtr, Xva]), np.concatenate([ytr, yva])
+    best_C, cv = select_C(cv_logistic_score(X, y), "Logistic regression")
     model = logistic(best_C).fit(Xtr, ytr)
-    return model.predict(Xva), model.predict(Xte), {"C": best_C}
+    return model.predict(Xva), model.predict(Xte), {"C": best_C, "cv_macro_f1": cv[best_C]}
 
 
 def run_pca_logistic(splits):
     (Xtr, ytr, _), (Xva, yva, _), (Xte, yte, _) = splits["train"], splits["validation"], splits["test"]
+    X, y = np.vstack([Xtr, Xva]), np.concatenate([ytr, yva])
+    folds = cv_folds(y)
     max_dim = min(Xtr.shape) - 1
     best, best_f1 = None, -1.0
     for dim in [d for d in PCA_DIM_GRID if d <= max_dim]:
-        pca = PCA(n_components=dim, random_state=0).fit(Xtr)
-        Ztr, Zva = pca.transform(Xtr), pca.transform(Xva)
-        C, val = select_C(lambda C: scores(yva, logistic(C).fit(Ztr, ytr).predict(Zva))["macro_f1"],
-                          warn=False)
-        if val[C] > best_f1:
-            best, best_f1, best_grid = (dim, C), val[C], list(val)
+        def pca_transform(Xa, Xb, dim=dim):
+            p = PCA(n_components=dim, random_state=0).fit(Xa)
+            return p.transform(Xa), p.transform(Xb)
+        C, cv = select_C(cv_logistic_score(X, y, folds=folds, transform=pca_transform), warn=False)
+        if cv[C] > best_f1:
+            best, best_f1, best_grid = (dim, C), cv[C], list(cv)
     dim, C = best
     check_grid_edge(f"PCA {dim} + logistic regression", C, best_grid)
     pca = PCA(n_components=dim, random_state=0).fit(Xtr)
     model = logistic(C).fit(pca.transform(Xtr), ytr)
     return (model.predict(pca.transform(Xva)), model.predict(pca.transform(Xte)),
-            {"n_components": dim, "C": C,
+            {"n_components": dim, "C": C, "cv_macro_f1": best_f1,
              "explained_variance": float(pca.explained_variance_ratio_.sum())})
 
 
@@ -222,14 +257,16 @@ def run_mlp(splits):
 
 
 def evaluate_latent(name, Z_train, y_train, Z_val, y_val, Z_test, y_test, out_dir=None):
-    """Score any learned representation (e.g. VAE mu) with the same protocol as PCA + LR."""
-    best_C, val = select_C(
-        lambda C: scores(y_val, logistic(C).fit(Z_train, y_train).predict(Z_val))["macro_f1"], name)
+    """Score any learned representation (e.g. VAE mu) with the same protocol as PCA + LR:
+    C by 5-fold CV on train + validation, final model trained on train, scored once on test."""
+    Z = np.vstack([np.asarray(Z_train), np.asarray(Z_val)])
+    y = np.concatenate([np.asarray(y_train), np.asarray(y_val)])
+    best_C, cv = select_C(cv_logistic_score(Z, y), name)
     model = logistic(best_C).fit(Z_train, y_train)
     pred_test = model.predict(Z_test)
     row = {"model": name, "n_features": Z_train.shape[1], "runs": "1 (deterministic)",
-           "best_C": best_C,
-           "val_macro_f1": val[best_C],
+           "best_C": best_C, "cv_macro_f1": cv[best_C],
+           "val_macro_f1": scores(y_val, model.predict(Z_val))["macro_f1"],
            **{f"test_{k}": v for k, v in scores(y_test, pred_test).items()}}
     if out_dir is not None:
         out_dir = Path(out_dir)
@@ -292,6 +329,7 @@ def main():
     best_params["Logistic regression"] = params
     rows.append({"model": "Logistic regression", "n_features": splits["train"][0].shape[1],
                  "runs": "1 (deterministic)", "best_C": params["C"],
+                 "cv_macro_f1": params["cv_macro_f1"],
                  "val_macro_f1": scores(yva, pred_val)["macro_f1"],
                  **{f"test_{k}": v for k, v in scores(yte, pred_test).items()}})
     save_test_outputs("Logistic regression", yte, pred_test, args.out_dir)
@@ -301,6 +339,7 @@ def main():
     best_params["PCA + logistic regression"] = params
     rows.append({"model": "PCA + logistic regression", "n_features": params["n_components"],
                  "runs": "1 (deterministic)", "best_C": params["C"],
+                 "cv_macro_f1": params["cv_macro_f1"],
                  "val_macro_f1": scores(yva, pred_val)["macro_f1"],
                  **{f"test_{k}": v for k, v in scores(yte, pred_test).items()}})
     save_test_outputs("PCA + logistic regression", yte, pred_test, args.out_dir)
@@ -310,7 +349,7 @@ def main():
     best_params["MLP"] = params
     test_runs = [scores(yte, pt) for _, pt in runs]
     row = {"model": "MLP", "n_features": splits["train"][0].shape[1],
-           "runs": f"{len(MLP_SEEDS)} seeds", "best_C": "-",
+           "runs": f"{len(MLP_SEEDS)} seeds", "best_C": "-", "cv_macro_f1": np.nan,
            "val_macro_f1": float(np.mean([scores(yva, pv)["macro_f1"] for pv, _ in runs]))}
     for k in ["macro_f1", "accuracy", "balanced_accuracy"]:
         values = [r[k] for r in test_runs]
@@ -324,9 +363,9 @@ def main():
     table.round(4).to_csv(table_path, index=False)
     (args.out_dir / "best_hyperparameters.json").write_text(json.dumps(best_params, indent=2))
 
-    print("\nTest-set results (hyperparameters picked on validation macro-F1):")
-    cols = ["model", "n_features", "runs", "best_C", "val_macro_f1", "test_macro_f1", "test_accuracy",
-            "test_balanced_accuracy"]
+    print("\nTest-set results (LR C by 5-fold CV on train+val; MLP alpha on validation):")
+    cols = ["model", "n_features", "runs", "best_C", "cv_macro_f1", "val_macro_f1", "test_macro_f1",
+            "test_accuracy", "test_balanced_accuracy"]
     print(table[cols].round(3).to_string(index=False))
     print("MLP: mean over seeds", MLP_SEEDS, "| sample std (ddof=1) of test macro-F1 =",
           round(row["test_macro_f1_std"], 3))
