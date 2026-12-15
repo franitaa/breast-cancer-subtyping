@@ -37,7 +37,8 @@ Everything is saved to results/beyond_pam50/.
 
 Uncertainty: every test macro-F1 comes with a 95% bootstrap CI (2,000 resamples of the
 test set), and comparisons use a paired bootstrap (same resampled tumors for both models)
-for the difference against a reference row. All logistic regressions pick C with baselines.select_C().
+for the difference against a reference row. All logistic regressions pick C as in
+baselines.py: 5-fold CV on train + validation pooled, final model trained on train only.
 
 Scoring a learned latent (e.g. the VAE mean) on the IHC task, from Python:
     from beyond_pam50 import load_ihc_task, evaluate_representation
@@ -58,7 +59,7 @@ from sklearn.linear_model import LogisticRegression
 from scipy.stats import mannwhitneyu
 from sklearn.metrics import accuracy_score, f1_score, recall_score
 
-from baselines import SUBTYPES, load_data, select_C
+from baselines import SUBTYPES, cv_logistic_score, load_data, select_C
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 SPLITS = ["train", "validation", "test"]
@@ -107,12 +108,11 @@ def gene_columns(data_dir):
 
 
 def tune_logistic(Xtr, ytr, Xva, yva, labels, name=""):
-    """Class-weighted logistic regression, C picked by validation macro-F1 (baselines.select_C)."""
-    def val_f1(C):
-        model = LogisticRegression(C=C, class_weight="balanced", max_iter=5000, random_state=0)
-        return f1_score(yva, model.fit(Xtr, ytr).predict(Xva), labels=labels, average="macro")
-    best_C, val = select_C(val_f1, name or f"{Xtr.shape[1]} features")
-    best_f1 = val[best_C]
+    """Class-weighted logistic regression; C by 5-fold CV on train + validation pooled
+    (baselines.select_C), final model trained on train. Returns (model, C, CV macro-F1)."""
+    X, y = np.vstack([Xtr, Xva]), np.concatenate([np.asarray(ytr), np.asarray(yva)])
+    best_C, cv = select_C(cv_logistic_score(X, y, labels), name or f"{Xtr.shape[1]} features")
+    best_f1 = cv[best_C]
     model = LogisticRegression(C=best_C, class_weight="balanced", max_iter=5000, random_state=0)
     return model.fit(Xtr, ytr), best_C, best_f1
 
@@ -161,11 +161,11 @@ def bootstrap(y_true, y_pred, labels, ref_pred=None, focus=None, n_boot=N_BOOT, 
     return {k: round(float(v), 4) for k, v in out.items()}
 
 
-def score_row(name, condition, n_features, y_true, y_pred, labels, best_C, val_f1,
+def score_row(name, condition, n_features, y_true, y_pred, labels, best_C, cv_f1,
               ref_pred=None, ref_name=None, focus=None):
     row = {
         "representation": name, "genes": condition, "n_features": n_features,
-        "best_C": best_C, "val_macro_f1": round(val_f1, 4),
+        "best_C": best_C, "cv_macro_f1": round(cv_f1, 4),
         "test_macro_f1": round(f1_score(y_true, y_pred, labels=labels, average="macro"), 4),
         "test_accuracy": round(accuracy_score(y_true, y_pred), 4),
     }
@@ -181,7 +181,7 @@ def score_row(name, condition, n_features, y_true, y_pred, labels, best_C, val_f
 
 
 def print_table(table, labels):
-    cols = ["representation", "genes", "n_features", "best_C", "test_macro_f1",
+    cols = ["representation", "genes", "n_features", "best_C", "cv_macro_f1", "test_macro_f1",
             "test_macro_f1_ci_low", "test_macro_f1_ci_high", "test_accuracy"]
     cols += [f"recall_{g}" for g in labels]
     cols += [c for c in ["reference", "delta_vs_ref", "delta_ci_low", "delta_ci_high",
